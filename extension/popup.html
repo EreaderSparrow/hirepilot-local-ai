@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HirePilot Local AI Copilot</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="app">
+      <!-- Header -->
+      <header class="header">
+        <div class="brand">
+          <img src="icons/icon48.png" alt="HirePilot" class="brand-icon" />
+          <div class="brand-text">
+            <h1>HirePilot Local AI</h1>
+            <p>Human-in-the-Loop Copilot</p>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button
+            id="btn-refresh"
+            class="icon-btn"
+            type="button"
+            title="Refresh backend & applications"
+            aria-label="Refresh status"
+          >
+            ↻
+          </button>
+          <button
+            id="btn-settings"
+            class="icon-btn"
+            type="button"
+            title="Configure backend URL"
+            aria-label="Settings"
+          >
+            ⚙
+          </button>
+        </div>
+      </header>
+
+      <!-- Status Pills -->
+      <section class="status-bar" aria-label="Connection status">
+        <div id="pill-backend" class="status-pill status-pending">
+          <span class="dot"></span>
+          <span id="backend-status-text">Backend: Checking…</span>
+        </div>
+        <div id="pill-ai" class="status-pill status-pending">
+          <span class="dot"></span>
+          <span id="ai-status-text">Local AI: Checking…</span>
+        </div>
+      </section>
+
+      <!-- Collapsible Settings Panel -->
+      <section id="settings-panel" class="card settings-panel hidden">
+        <label class="field-label" for="input-backend-url">
+          Local HirePilot Backend URL
+        </label>
+        <div class="settings-row">
+          <input
+            id="input-backend-url"
+            type="url"
+            placeholder="http://127.0.0.1:8000"
+            value="http://127.0.0.1:8000"
+          />
+          <button id="btn-save-settings" class="btn btn-secondary btn-sm" type="button">
+            Save
+          </button>
+        </div>
+        <div class="settings-links">
+          <a
+            id="link-dashboard"
+            href="http://localhost:5173"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Open HirePilot Web Dashboard ↗
+          </a>
+        </div>
+      </section>
+
+      <!-- Notification / Verification Banners -->
+      <div id="captcha-banner" class="banner banner-warning hidden" role="alert">
+        <div class="banner-title">Verification Check Detected</div>
+        <div id="captcha-banner-text" class="banner-body">
+          Fields &amp; tailored documents pre-filled! Please complete the verification check and review before clicking Submit.
+        </div>
+      </div>
+
+      <div id="feedback-banner" class="banner hidden" role="status">
+        <div id="feedback-text" class="banner-body"></div>
+      </div>
+
+      <!-- Section 1: Active Tab Job Clipper -->
+      <section class="card">
+        <div class="card-header">
+          <h2>1. Active Tab Job Clipper</h2>
+          <span id="active-tab-host" class="chip">Reading tab…</span>
+        </div>
+        <p id="active-tab-title" class="tab-preview">
+          Open a LinkedIn, Indeed, Greenhouse, Lever, Ashby, Workday, or company job posting.
+        </p>
+        <div class="btn-stack">
+          <button id="btn-clip-only" class="btn btn-secondary" type="button">
+            Clip Job from This Tab
+          </button>
+          <button id="btn-clip-tailor" class="btn btn-primary" type="button">
+            Clip + Tailor CV &amp; Intro Letter with Local AI
+          </button>
+        </div>
+      </section>
+
+      <!-- Section 2: Ready-to-Apply Applications & Autofill -->
+      <section class="card">
+        <div class="card-header">
+          <h2>2. Tailored Applications</h2>
+          <span id="apps-count-badge" class="chip chip-indigo">0 ready</span>
+        </div>
+
+        <div class="select-row">
+          <label class="sr-only" for="select-application">Select ready-to-apply application</label>
+          <select id="select-application" disabled>
+            <option value="">Loading ready-to-apply applications…</option>
+          </select>
+        </div>
+
+        <label class="toggle-row">
+          <input id="chk-show-all-active" type="checkbox" />
+          <span>Also include awaiting-verification / draft applications</span>
+        </label>
+
+        <!-- Selected Application Card -->
+        <div id="selected-app-card" class="app-detail hidden">
+          <div class="app-detail-top">
+            <div class="app-detail-meta">
+              <div id="detail-title" class="detail-title">—</div>
+              <div id="detail-company" class="detail-company">—</div>
+            </div>
+            <span id="detail-score" class="score-badge">—</span>
+          </div>
+
+          <div class="detail-tags">
+            <span id="detail-status" class="mini-tag">ready_to_apply</span>
+            <span id="detail-ats" class="mini-tag">ATS</span>
+            <span id="detail-attachments" class="mini-tag">0 vault docs</span>
+          </div>
+
+          <div class="pdf-links">
+            <a
+              id="link-cv-pdf"
+              class="pdf-link disabled"
+              href="#"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              📄 Tailored CV PDF
+            </a>
+            <a
+              id="link-intro-pdf"
+              class="pdf-link disabled"
+              href="#"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              ✉ Intro Letter PDF
+            </a>
+            <a
+              id="link-apply-url"
+              class="pdf-link disabled"
+              href="#"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Open job application page"
+            >
+              ↗ Apply Page
+            </a>
+          </div>
+        </div>
+
+        <div class="btn-stack">
+          <button id="btn-autofill" class="btn btn-emerald" type="button" disabled>
+            Autofill Current Application Page
+          </button>
+          <button id="btn-mark-applied" class="btn btn-outline" type="button" disabled>
+            Mark as Applied
+          </button>
+        </div>
+      </section>
+
+      <!-- Compliance Footer -->
+      <footer class="footer">
+        <span>100% Local • Human-in-the-Loop</span>
+        <span>Never bypasses CAPTCHAs or auto-submits</span>
+      </footer>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
