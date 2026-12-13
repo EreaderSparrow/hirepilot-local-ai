@@ -1010,10 +1010,12 @@ async def tailor_job_application(db: Session, job_id: int) -> dict[str, Any]:
     db.commit()
     db.refresh(app_record)
     db.refresh(job)
-    # Ensure relationship is populated
-    app_record.job = job
 
-    serialized_app = serialize_application(app_record).model_dump(mode="json")
+    # Run AI CV & Document Quality Self-Auditor automatically after PDF generation
+    from ai_engine.quality_auditor import audit_application_quality
+
+    audit_result = await audit_application_quality(db, app_record.id, use_ai_critic=False)
+    serialized_app = audit_result["application"]
 
     return {
         "application": serialized_app,

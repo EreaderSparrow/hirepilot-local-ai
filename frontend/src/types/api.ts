@@ -203,6 +203,15 @@ export type ApplicationStatus =
   | 'offer'
   | 'rejected';
 
+export interface QualityAuditResult {
+  score?: number;
+  passed?: boolean;
+  checks?: Record<string, boolean>;
+  issues?: string[];
+  fixes_applied?: string[];
+  audited_at?: string;
+}
+
 export interface ApplicationRecord {
   id: number;
   job_id: number;
@@ -215,6 +224,10 @@ export interface ApplicationRecord {
   screening_answers_generated_json: Record<string, string> | CustomQAItem[] | null;
   attached_document_ids_json: number[];
   compliance_note: string | null;
+  quality_score?: number | null;
+  quality_passed?: boolean;
+  quality_audit_json?: QualityAuditResult | null;
+  submission_mode?: string;
   applied_at: string | null;
   created_at: string;
   updated_at: string;
@@ -227,10 +240,16 @@ export interface ApplicationRecord {
 
 export interface ApplicationPatchRequest {
   status?: string;
+  submission_mode?: string;
   tailored_cv_markdown?: string;
   tailored_intro_letter_text?: string;
   attached_document_ids_json?: number[];
   screening_answers_generated_json?: Record<string, string> | CustomQAItem[];
+}
+
+export interface AuditResponse {
+  application: ApplicationRecord;
+  audit: QualityAuditResult;
 }
 
 export interface RecommendedModel {
@@ -328,4 +347,139 @@ export interface LaunchSessionResponse {
   message: string;
 }
 
-export type ActiveTab = 'discover' | 'profile' | 'studio' | 'ai' | 'extension';
+// Phase 2: Autopilot, Portal Sessions & Read-Only Email Status Tracker
+export interface AutopilotConfig {
+  auto_submit_enabled: boolean;
+  min_match_score: number;
+  min_quality_score: number;
+  daily_apply_limit: number;
+  dry_run: boolean;
+  auto_tailor_unprepared: boolean;
+  applied_today_count: number;
+}
+
+export interface AutopilotConfigUpdate {
+  auto_submit_enabled: boolean;
+  min_match_score: number;
+  min_quality_score: number;
+  daily_apply_limit: number;
+  dry_run: boolean;
+  auto_tailor_unprepared: boolean;
+}
+
+export interface AutoApplyResponse {
+  application_id: number;
+  status: string;
+  submission_mode: string;
+  auto_submitted: boolean;
+  paused_for_human: boolean;
+  pause_reason: string | null;
+  quality_score: number | null;
+  filled_fields: string[];
+  attached_files: string[];
+  message: string;
+  application?: ApplicationRecord;
+  company?: string;
+  title?: string;
+  skipped_reason?: string;
+}
+
+export interface BatchAutoApplyRequest {
+  application_ids?: number[];
+  job_ids?: number[];
+  dry_run?: boolean | null;
+}
+
+export interface BatchAutoApplyResponse {
+  processed: number;
+  auto_submitted: number;
+  paused_for_human: number;
+  skipped_low_match_or_quality: number;
+  skipped_daily_limit: number;
+  dry_run: boolean;
+  results: AutoApplyResponse[];
+}
+
+export interface AutopilotRunRequest {
+  discover_filters?: Partial<JobDiscoverRequest> | null;
+  max_applications?: number;
+  dry_run?: boolean | null;
+}
+
+export interface AutopilotRunResponse {
+  discovered_new: number;
+  processed: number;
+  auto_submitted: number;
+  paused_for_human: number;
+  skipped_low_match_or_quality: number;
+  skipped_daily_limit?: number;
+  dry_run: boolean;
+  results: AutoApplyResponse[];
+}
+
+export interface SupportedPortal {
+  id: string;
+  name: string;
+  login_url: string;
+}
+
+export interface PortalSessionStatus {
+  profile_dir: string;
+  profile_initialized: boolean;
+  session_open: boolean;
+  active_urls: string[];
+  supported_portals: SupportedPortal[];
+  message?: string;
+}
+
+export interface PortalSessionActionResponse {
+  status?: string;
+  session_open?: boolean;
+  active_urls?: string[];
+  profile_dir?: string;
+  profile_initialized?: boolean;
+  url?: string;
+  message?: string;
+}
+
+export interface InboxMatchedUpdate {
+  application_id: number;
+  company: string;
+  title: string;
+  old_status: string;
+  new_status: string;
+  subject: string;
+  received_at: string;
+}
+
+export interface InboxSyncResponse {
+  synced: boolean;
+  scanned_count: number;
+  skipped_security_emails: number;
+  matched_updates: InboxMatchedUpdate[];
+  message: string;
+}
+
+export interface InboxConfig {
+  enabled: boolean;
+  imap_host: string;
+  imap_port: number;
+  email_address: string;
+  folder: string;
+  has_password: boolean;
+  lookback_days: number;
+  last_sync_at: string | null;
+  last_sync_summary: Record<string, unknown> | null;
+}
+
+export interface InboxConfigUpdate {
+  enabled: boolean;
+  imap_host: string;
+  imap_port: number;
+  email_address: string;
+  app_password?: string | null;
+  folder: string;
+  lookback_days: number;
+}
+
+export type ActiveTab = 'discover' | 'profile' | 'studio' | 'autopilot' | 'ai' | 'extension';

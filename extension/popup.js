@@ -23,6 +23,7 @@ const state = {
   allApplications: [],
   filteredApplications: [],
   selectedAppId: null,
+  autoSubmitIfUngated: false,
   busy: false,
 };
 
@@ -47,6 +48,7 @@ const dom = {
   appsCountBadge: document.getElementById("apps-count-badge"),
   selectApplication: document.getElementById("select-application"),
   chkShowAllActive: document.getElementById("chk-show-all-active"),
+  chkAutoSubmitUngated: document.getElementById("chk-auto-submit-ungated"),
   selectedAppCard: document.getElementById("selected-app-card"),
   detailTitle: document.getElementById("detail-title"),
   detailCompany: document.getElementById("detail-company"),
@@ -54,6 +56,8 @@ const dom = {
   detailStatus: document.getElementById("detail-status"),
   detailAts: document.getElementById("detail-ats"),
   detailAttachments: document.getElementById("detail-attachments"),
+  detailQualityBadge: document.getElementById("detail-quality-badge"),
+  detailQualityNote: document.getElementById("detail-quality-note"),
   linkCvPdf: document.getElementById("link-cv-pdf"),
   linkIntroPdf: document.getElementById("link-intro-pdf"),
   linkApplyUrl: document.getElementById("link-apply-url"),
@@ -96,9 +100,9 @@ function clearFeedback() {
   dom.feedbackBanner.classList.add("hidden");
 }
 
-function showCaptchaBanner(types = []) {
-  const suffix = types.length > 0 ? ` (${types.join(", ")})` : "";
-  dom.captchaBannerText.textContent = `Fields & tailored documents pre-filled! Please complete the verification check${suffix} and review before clicking Submit.`;
+function showCaptchaBanner(reasonText = "") {
+  const suffix = reasonText ? ` (${reasonText})` : "";
+  dom.captchaBannerText.textContent = `Fields & tailored documents pre-filled! Paused for human verification${suffix} — please complete the check / missing fields and review before clicking Submit.`;
   dom.captchaBanner.classList.remove("hidden");
 }
 
@@ -371,6 +375,46 @@ function renderSelectedApplicationDetail() {
     : 0;
   dom.detailAttachments.textContent = `${attachedCount} vault doc${attachedCount === 1 ? "" : "s"}`;
 
+  // AI Quality Audit Badge
+  const qScore = typeof app.quality_score === "number" ? Math.round(app.quality_score) : null;
+  const qPassed = app.quality_passed;
+  const qAudit = app.quality_audit_json && typeof app.quality_audit_json === "object"
+    ? app.quality_audit_json
+    : null;
+  const qIssues = Array.isArray(qAudit?.issues) ? qAudit.issues : [];
+
+  if (qScore !== null && qPassed === true) {
+    dom.detailQualityBadge.textContent = `AI Quality Audit: ${qScore}% Passed`;
+    dom.detailQualityBadge.className = "quality-badge quality-pass";
+    dom.detailQualityNote.classList.add("hidden");
+    dom.detailQualityNote.textContent = "";
+  } else if (qScore !== null && qPassed === false) {
+    dom.detailQualityBadge.textContent = `AI Quality Audit: ${qScore}% Needs Review`;
+    dom.detailQualityBadge.className = "quality-badge quality-warn";
+    if (qIssues.length > 0) {
+      dom.detailQualityNote.textContent = `Warning: ${String(qIssues[0])}${qIssues.length > 1 ? ` (+${qIssues.length - 1} more)` : ""}`;
+      dom.detailQualityNote.classList.remove("hidden");
+    } else {
+      dom.detailQualityNote.textContent = "Review tailored CV & Intro Letter before submitting.";
+      dom.detailQualityNote.classList.remove("hidden");
+    }
+  } else if (qScore !== null) {
+    dom.detailQualityBadge.textContent = `AI Quality Audit: ${qScore}%`;
+    dom.detailQualityBadge.className = "quality-badge quality-neutral";
+    dom.detailQualityNote.classList.add("hidden");
+    dom.detailQualityNote.textContent = "";
+  } else if (qPassed === true) {
+    dom.detailQualityBadge.textContent = "AI Quality Audit: Passed";
+    dom.detailQualityBadge.className = "quality-badge quality-pass";
+    dom.detailQualityNote.classList.add("hidden");
+    dom.detailQualityNote.textContent = "";
+  } else {
+    dom.detailQualityBadge.textContent = "AI Quality Audit: Not audited";
+    dom.detailQualityBadge.className = "quality-badge quality-neutral";
+    dom.detailQualityNote.classList.add("hidden");
+    dom.detailQualityNote.textContent = "";
+  }
+
   const cvUrl = resolveApiAssetUrl(app.download_urls?.cv_pdf);
   const introUrl = resolveApiAssetUrl(app.download_urls?.intro_letter_pdf);
   const applyUrl = app.job?.apply_url || app.job?.url || null;
@@ -483,16 +527,65 @@ async function handleAutofill() {
     const result = await runTabAction({
       type: "AUTOFILL_APPLICATION",
       payload: autofillPayload,
+      options: {
+        autoSubmitIfUngated: state.autoSubmitIfUngated,
+        qualityPassed: app.quality_passed,
+      },
     });
 
     const fileNames = (result.attachedFiles || []).map((f) => f.filename).join(", ");
     const filesSummary = fileNames ? ` Attached: ${fileNames}.` : "";
 
-    if (result.captchaDetected) {
-      showCaptchaBanner(result.captchaTypes || []);
+    if (result.pausedForGate) {
+      const reason =
+        result.pauseReason ||
+        [
+          ...(result.gateTypes || result.captchaTypes || []),
+          ...(result.missingRequiredFields?.length
+            ? [`${result.missingRequiredFields.length} empty required field(s)`]
+            : []),
+        ].join(" + ");
+
+      showCaptchaBanner(reason);
+      try {
+        await apiFetch(`/api/applications/${app.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            status: "awaiting_human_verification",
+            submission_mode: "paused_gate",
+          }),
+          timeoutMs: 10000,
+        });
+        await loadApplications(app.id);
+      } catch {
+        // Keep warning visible even if status sync fails
+      }
       showFeedback(
-        `Pre-filled ${result.filledCount} field(s) & attached ${result.attachedCount} file(s).${filesSummary}`,
+        `Pre-filled ${result.filledCount} field(s) & attached ${result.attachedCount} file(s).${filesSummary} Status set to awaiting_human_verification (paused_gate).`,
         "info"
+      );
+    } else if (result.autoSubmitted) {
+      try {
+        await apiFetch(`/api/applications/${app.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            status: "applied",
+            submission_mode: "auto_submitted",
+          }),
+          timeoutMs: 10000,
+        });
+      } catch {
+        // Non-fatal if status update fails after submission
+      }
+      showFeedback(
+        `Auto-submitted cleanly (un-gated)! Pre-filled ${result.filledCount} field(s) & attached ${result.attachedCount} file(s).${filesSummary} Marked as Applied.`,
+        "success"
+      );
+      await loadApplications();
+    } else if (result.blockedByQuality) {
+      showFeedback(
+        `Pre-filled ${result.filledCount} field(s) & attached ${result.attachedCount} file(s).${filesSummary} Auto-submit skipped because AI Quality Audit did not pass — please review and submit manually.`,
+        "warning"
       );
     } else {
       showFeedback(
@@ -520,7 +613,10 @@ async function handleMarkApplied() {
   try {
     await apiFetch(`/api/applications/${app.id}`, {
       method: "PATCH",
-      body: JSON.stringify({ status: "applied" }),
+      body: JSON.stringify({
+        status: "applied",
+        submission_mode: "assisted_manual",
+      }),
       timeoutMs: 10000,
     });
 
@@ -546,11 +642,14 @@ async function init() {
   const config = await sendBackgroundMessage({ type: "GET_CONFIG" }).catch(() => ({
     backendUrl: DEFAULT_BACKEND_URL,
     selectedAppId: null,
+    autoSubmitIfUngated: false,
   }));
 
   state.backendUrl = normalizeUrl(config?.backendUrl || DEFAULT_BACKEND_URL);
   state.selectedAppId = config?.selectedAppId || null;
+  state.autoSubmitIfUngated = Boolean(config?.autoSubmitIfUngated);
   dom.inputBackendUrl.value = state.backendUrl;
+  dom.chkAutoSubmitUngated.checked = state.autoSubmitIfUngated;
 
   await loadActiveTab();
   const online = await checkBackendAndAiStatus();
@@ -598,6 +697,15 @@ dom.selectApplication.addEventListener("change", () => {
 
 dom.chkShowAllActive.addEventListener("change", () => {
   applyApplicationFilter();
+});
+
+dom.chkAutoSubmitUngated.addEventListener("change", () => {
+  state.autoSubmitIfUngated = Boolean(dom.chkAutoSubmitUngated.checked);
+  sendBackgroundMessage({
+    type: "SET_CONFIG",
+    autoSubmitIfUngated: state.autoSubmitIfUngated,
+  }).catch(() => {});
+  chrome.storage.local.set({ autoSubmitIfUngated: state.autoSubmitIfUngated });
 });
 
 dom.btnClipOnly.addEventListener("click", () => handleClipJob({ tailorAfterClip: false }));

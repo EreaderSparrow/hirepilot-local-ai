@@ -1,15 +1,17 @@
 /**
  * HirePilot Local AI — User-Initiated Content Script
  *
- * Strictly Human-in-the-Loop Browser Copilot:
+ * Strictly Compliant Human-in-the-Loop Browser Copilot:
  * 1. Reads the currently visible job posting on the active tab ONLY when the
  *    user clicks "Clip Job" or "Clip + Tailor" in the popup.
  * 2. Pre-fills candidate form fields and attaches tailored PDFs/documents via
  *    DataTransfer ONLY when the user clicks "Autofill" in the popup.
- * 3. Passively detects CAPTCHA / Turnstile / reCAPTCHA / hCaptcha widgets and
- *    NEVER interacts with, clicks, or bypasses them.
- * 4. NEVER clicks the final Submit button — highlights it with a green outline
- *    so the user can review everything and submit manually.
+ * 3. Passively detects CAPTCHAs, 2FA/OTP verification inputs, login password
+ *    walls, and empty required fields — NEVER interacts with or bypasses gates.
+ * 4. By default highlights the Submit button for manual review; if the user
+ *    explicitly enables "Auto-Submit if Un-Gated", clicks Submit ONLY when
+ *    zero security gates exist, zero visible required fields are empty, and
+ *    AI Quality Audit did not fail.
  */
 
 (() => {
@@ -32,6 +34,20 @@
     '[data-sitekey][class*="recaptcha" i]',
     '[data-sitekey][class*="hcaptcha" i]',
   ];
+
+  const OTP_SELECTORS = [
+    'input[autocomplete="one-time-code"]',
+    'input[name*="otp" i]',
+    'input[id*="otp" i]',
+    'input[name*="verification" i]',
+    'input[id*="verification" i]',
+    'input[placeholder*="verification code" i]',
+    'input[placeholder*="one-time" i]',
+    'input[aria-label*="verification code" i]',
+    'input[aria-label*="one-time" i]',
+  ];
+
+  const LOGIN_PASSWORD_SELECTORS = ['input[type="password"]'];
 
   function cleanText(str) {
     if (!str) return "";
@@ -372,11 +388,15 @@
   }
 
   /* -------------------------------------------------------------------------
-   * Passive Verification / CAPTCHA Detection (Read-Only — NEVER Interact)
+   * Passive Security Gate Detection (Read-Only — NEVER Interact or Bypass)
+   * Detects CAPTCHAs, 2FA/OTP verification code inputs, and login password walls.
    * ------------------------------------------------------------------------- */
-  function detectVerificationWidgets() {
-    const foundTypes = new Set();
+  function detectSecurityGates() {
+    const captchaTypes = new Set();
+    const gateTypes = new Set();
     let firstElement = null;
+    let otpDetected = false;
+    let loginWallDetected = false;
 
     for (const selector of CAPTCHA_SELECTORS) {
       let matches = [];
@@ -395,20 +415,61 @@
         const id = (el.id || "").toLowerCase();
 
         if (src.includes("turnstile") || src.includes("cloudflare") || cls.includes("turnstile")) {
-          foundTypes.add("Cloudflare Turnstile");
+          captchaTypes.add("Cloudflare Turnstile");
+          gateTypes.add("Cloudflare Turnstile");
         } else if (src.includes("hcaptcha") || cls.includes("h-captcha")) {
-          foundTypes.add("hCaptcha");
+          captchaTypes.add("hCaptcha");
+          gateTypes.add("hCaptcha");
         } else if (src.includes("recaptcha") || cls.includes("g-recaptcha")) {
-          foundTypes.add("reCAPTCHA");
+          captchaTypes.add("reCAPTCHA");
+          gateTypes.add("reCAPTCHA");
         } else if (id.includes("captcha") || cls.includes("captcha")) {
-          foundTypes.add("CAPTCHA Verification");
+          captchaTypes.add("CAPTCHA Verification");
+          gateTypes.add("CAPTCHA Verification");
         }
       }
     }
 
+    for (const selector of OTP_SELECTORS) {
+      let matches = [];
+      try {
+        matches = Array.from(document.querySelectorAll(selector));
+      } catch {
+        continue;
+      }
+      for (const el of matches) {
+        if (!el.disabled && isElementVisible(el)) {
+          otpDetected = true;
+          gateTypes.add("2FA / OTP Verification Code");
+          if (!firstElement) firstElement = el;
+        }
+      }
+    }
+
+    for (const selector of LOGIN_PASSWORD_SELECTORS) {
+      let matches = [];
+      try {
+        matches = Array.from(document.querySelectorAll(selector));
+      } catch {
+        continue;
+      }
+      for (const el of matches) {
+        if (!el.disabled && isElementVisible(el)) {
+          loginWallDetected = true;
+          gateTypes.add("Login / Password Wall");
+          if (!firstElement) firstElement = el;
+        }
+      }
+    }
+
+    const captchaDetected = captchaTypes.size > 0;
     return {
-      detected: foundTypes.size > 0,
-      types: Array.from(foundTypes),
+      detected: captchaDetected || otpDetected || loginWallDetected,
+      captchaDetected,
+      captchaTypes: Array.from(captchaTypes),
+      otpDetected,
+      loginWallDetected,
+      gateTypes: Array.from(gateTypes),
       element: firstElement,
     };
   }
@@ -424,6 +485,92 @@
     } catch {
       return false;
     }
+  }
+
+  function isSecurityGateInput(el) {
+    if (!el || el.tagName?.toLowerCase() !== "input") return false;
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    if (type === "password") return true;
+    const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+    if (ac === "one-time-code") return true;
+    const meta = [
+      el.getAttribute("name") || "",
+      el.getAttribute("id") || "",
+      el.getAttribute("placeholder") || "",
+      el.getAttribute("aria-label") || "",
+    ]
+      .join(" ")
+      .toLowerCase();
+    return /\b(otp|one-?time|2fa|two-?factor|verification[\s_-]?code|security[\s_-]?code)\b/.test(
+      meta
+    );
+  }
+
+  function findEmptyVisibleRequiredFields() {
+    const missing = [];
+    const checkedRadioGroups = new Set();
+    let requiredEls = [];
+    try {
+      requiredEls = Array.from(
+        document.querySelectorAll('[required], [aria-required="true"]')
+      );
+    } catch {
+      return missing;
+    }
+
+    for (const el of requiredEls) {
+      const tag = (el.tagName || "").toLowerCase();
+      if (!["input", "textarea", "select"].includes(tag)) continue;
+      if (el.disabled || el.readOnly) continue;
+      if (isInsideVerificationContainer(el) || isSecurityGateInput(el)) continue;
+
+      const type = (el.getAttribute("type") || "text").toLowerCase();
+      if (["hidden", "submit", "button", "image", "reset", "password"].includes(type)) {
+        continue;
+      }
+
+      // File inputs are often visually hidden inside custom dropzones; check them if enabled
+      if (tag === "input" && type === "file") {
+        if (!el.files || el.files.length === 0) {
+          const label = cleanText(getFieldDescriptor(el)).slice(0, 48) || "required file upload";
+          missing.push(label);
+        }
+        continue;
+      }
+
+      if (!isElementVisible(el)) continue;
+
+      if (tag === "input" && type === "radio") {
+        const groupName = el.getAttribute("name") || "";
+        if (groupName) {
+          if (checkedRadioGroups.has(groupName)) continue;
+          checkedRadioGroups.add(groupName);
+          const group = Array.from(
+            document.querySelectorAll(`input[type="radio"][name="${CSS.escape ? CSS.escape(groupName) : groupName}"]`)
+          );
+          if (!group.some((r) => r.checked)) {
+            missing.push(cleanText(getFieldDescriptor(el)).slice(0, 48) || groupName);
+          }
+        } else if (!el.checked) {
+          missing.push(cleanText(getFieldDescriptor(el)).slice(0, 48) || "required option");
+        }
+        continue;
+      }
+
+      if (tag === "input" && type === "checkbox") {
+        if (!el.checked) {
+          missing.push(cleanText(getFieldDescriptor(el)).slice(0, 48) || "required checkbox");
+        }
+        continue;
+      }
+
+      const val = String(el.value ?? "").trim();
+      if (!val) {
+        missing.push(cleanText(getFieldDescriptor(el)).slice(0, 48) || el.name || el.id || "required field");
+      }
+    }
+
+    return Array.from(new Set(missing));
   }
 
   /* -------------------------------------------------------------------------
@@ -1010,7 +1157,7 @@
   /* -------------------------------------------------------------------------
    * Main Autofill Orchestrator
    * ------------------------------------------------------------------------- */
-  function runAutofill(payload) {
+  function runAutofill(payload, options = {}) {
     const fields = payload?.fields || {};
     const screeningEntries = normalizeScreeningAnswers(payload?.screening_answers);
     const filledFields = [];
@@ -1019,7 +1166,7 @@
       document.querySelectorAll("input, textarea, select")
     ).filter((el) => {
       if (el.disabled || el.readOnly) return false;
-      if (isInsideVerificationContainer(el)) return false;
+      if (isInsideVerificationContainer(el) || isSecurityGateInput(el)) return false;
       const tag = el.tagName.toLowerCase();
       if (tag === "input") {
         const t = (el.getAttribute("type") || "text").toLowerCase();
@@ -1093,33 +1240,81 @@
     // 3. Attach tailored CV PDF, Intro Letter PDF & Vault Attachments
     const attachedFiles = attachPreparedFiles(payload?.files || []);
 
-    // 4. Passive CAPTCHA / Verification check (NEVER interact!)
-    const verification = detectVerificationWidgets();
+    // 4. Passive Security Gate Check (CAPTCHA / 2FA OTP / Login Wall — NEVER interact!)
+    const gates = detectSecurityGates();
 
-    // 5. Highlight Submit button (NEVER click!) and scroll for human review
+    // 5. Check for any still-empty visible required fields after autofill
+    const missingRequiredFields = findEmptyVisibleRequiredFields();
+
+    // 6. Highlight Submit button and evaluate optional un-gated auto-submit
     const submitBtn = highlightSubmitButton();
-    if (verification.detected && verification.element) {
-      try {
-        verification.element.scrollIntoView({ behavior: "smooth", block: "center" });
-      } catch {
-        // Ignore scroll errors
-      }
-    } else if (submitBtn) {
-      try {
-        submitBtn.scrollIntoView({ behavior: "smooth", block: "center" });
-      } catch {
-        // Ignore scroll errors
-      }
-    }
+    const autoSubmitRequested = Boolean(options?.autoSubmitIfUngated);
+    const qualityPassed = options?.qualityPassed !== false;
+    const hasMissingRequired = missingRequiredFields.length > 0;
+    const pausedForGate = gates.detected || hasMissingRequired;
 
-    // 6. Display human-in-the-loop toast
-    if (verification.detected) {
+    let autoSubmitted = false;
+    let blockedByQuality = false;
+    let pauseReason = null;
+
+    if (pausedForGate) {
+      const reasons = [...gates.gateTypes];
+      if (hasMissingRequired) {
+        reasons.push(`${missingRequiredFields.length} empty required field(s)`);
+      }
+      pauseReason = reasons.join(" + ");
+
+      if (gates.element) {
+        try {
+          gates.element.scrollIntoView({ behavior: "smooth", block: "center" });
+        } catch {
+          // Ignore scroll errors
+        }
+      } else if (submitBtn) {
+        try {
+          submitBtn.scrollIntoView({ behavior: "smooth", block: "center" });
+        } catch {
+          // Ignore scroll errors
+        }
+      }
+
       showCopilotToast(
-        "HirePilot Copilot • Verification Required",
-        "Fields & tailored documents pre-filled! Please complete the verification check and review before clicking Submit.",
+        "HirePilot Copilot • Human Verification Required",
+        `Fields & tailored documents pre-filled! Paused (${pauseReason}) — please complete the check / missing fields and review before clicking Submit.`,
         "warning"
       );
+    } else if (autoSubmitRequested && !qualityPassed) {
+      blockedByQuality = true;
+      if (submitBtn) {
+        try {
+          submitBtn.scrollIntoView({ behavior: "smooth", block: "center" });
+        } catch {
+          // Ignore scroll errors
+        }
+      }
+      showCopilotToast(
+        "HirePilot Copilot • Quality Review Required",
+        "Fields & documents pre-filled, but AI Quality Audit did not pass — auto-submit was skipped so you can review and click Submit manually.",
+        "warning"
+      );
+    } else if (autoSubmitRequested && submitBtn) {
+      // Strictly un-gated (zero CAPTCHA, zero 2FA/OTP, zero password wall,
+      // zero empty required fields) AND quality_passed !== false.
+      submitBtn.click();
+      autoSubmitted = true;
+      showCopilotToast(
+        "HirePilot Copilot • Auto-Submitted (Un-Gated)",
+        `Pre-filled ${filledFields.length} field(s), attached ${attachedFiles.length} document(s), and submitted cleanly with zero security gates detected.`,
+        "success"
+      );
     } else {
+      if (submitBtn) {
+        try {
+          submitBtn.scrollIntoView({ behavior: "smooth", block: "center" });
+        } catch {
+          // Ignore scroll errors
+        }
+      }
       const summaryLine = `Pre-filled ${filledFields.length} field(s) and attached ${attachedFiles.length} document(s). Please review everything and click Submit when ready.`;
       showCopilotToast("HirePilot Copilot • Ready for Review", summaryLine, "success");
     }
@@ -1130,8 +1325,16 @@
       filledFields: Array.from(new Set(filledFields)),
       attachedCount: attachedFiles.length,
       attachedFiles,
-      captchaDetected: verification.detected,
-      captchaTypes: verification.types,
+      captchaDetected: gates.captchaDetected,
+      captchaTypes: gates.captchaTypes,
+      otpDetected: gates.otpDetected,
+      loginWallDetected: gates.loginWallDetected,
+      gateTypes: gates.gateTypes,
+      missingRequiredFields,
+      pausedForGate,
+      pauseReason,
+      autoSubmitted,
+      blockedByQuality,
       submitHighlighted: Boolean(submitBtn),
     };
   }
@@ -1164,7 +1367,7 @@
 
     if (message.type === "AUTOFILL_APPLICATION") {
       try {
-        const result = runAutofill(message.payload);
+        const result = runAutofill(message.payload, message.options || {});
         sendResponse(result);
       } catch (err) {
         sendResponse({

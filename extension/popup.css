@@ -464,6 +464,56 @@ body {
   text-transform: lowercase;
 }
 
+.quality-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.quality-badge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+}
+
+.quality-pass {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #6ee7b7;
+}
+
+.quality-warn {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #fcd34d;
+}
+
+.quality-neutral {
+  background: var(--surface-alt);
+  border-color: var(--border);
+  color: var(--text-muted);
+}
+
+.quality-note {
+  font-size: 10.5px;
+  color: #fde68a;
+  line-height: 1.35;
+}
+
+.auto-submit-toggle {
+  background: rgba(99, 102, 241, 0.08);
+  border: 1px solid rgba(99, 102, 241, 0.25);
+  border-radius: 7px;
+  padding: 6px 8px;
+  color: #cbd5e1;
+  line-height: 1.35;
+}
+
 .pdf-links {
   display: flex;
   flex-wrap: wrap;

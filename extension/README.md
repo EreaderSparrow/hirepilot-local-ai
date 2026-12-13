@@ -5,8 +5,9 @@ A privacy-first, **human-in-the-loop** Chrome / Chromium / Edge / Brave extensio
 ## Strict Compliance & Privacy Guarantees
 
 - **100% User-Initiated**: Runs on the active tab *only* when you explicitly click a button in the popup (`activeTab` + `scripting`). Never performs background crawling or automated scraping of LinkedIn, Indeed, or any other site.
-- **Zero CAPTCHA / Anti-Bot Bypasses**: Passively detects verification widgets (Cloudflare Turnstile, reCAPTCHA, hCaptcha, generic CAPTCHAs) and never interacts with or clicks them. Instead, it alerts you clearly to complete verification manually.
-- **Never Auto-Submits**: Pre-fills candidate inputs, attaches your tailored PDFs and vault documents, and highlights the Submit button with a green outline so you always review and click Submit yourself.
+- **Zero CAPTCHA / 2FA / Login Bypasses**: Passively detects CAPTCHAs (Cloudflare Turnstile, reCAPTCHA, hCaptcha, generic CAPTCHAs), 2FA/OTP verification code inputs, login password walls, and empty required fields — and never interacts with or bypasses them. Instead, it pauses cleanly, alerts you to complete verification manually, and sets the application status to `awaiting_human_verification` (`submission_mode: "paused_gate"`).
+- **Manual-First with Optional Un-Gated Auto-Submit**: By default, HirePilot pre-fills fields, attaches tailored PDFs/documents, and highlights the Submit button with a green outline so you review and click Submit yourself. If you explicitly toggle **"Auto-Submit if Un-Gated (No CAPTCHA / 2FA / Missing Required Fields)"** ON, it clicks Submit *only* when zero security gates exist, zero visible required fields are empty, and the AI Quality Audit did not fail.
+- **AI Quality Audit Transparency**: Displays `quality_score` and `quality_passed` status from HirePilot's AI CV Quality Self-Auditor directly on the selected application card.
 - **Local-Only Communication**: Communicates exclusively with your configurable local HirePilot backend (default `http://127.0.0.1:8000`).
 
 ---

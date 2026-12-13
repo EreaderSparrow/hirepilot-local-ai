@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Bot,
   Compass,
   Cpu,
   FileSpreadsheet,
@@ -19,10 +20,12 @@ import type {
   ActiveTab,
   AiStatus,
   ApplicationRecord,
+  AutopilotConfig,
   HealthStatus,
   ProfileDocument,
   UserProfile,
 } from './types/api';
+import { AutopilotAccountsView } from './views/AutopilotAccountsView';
 import { ExtensionGuideView } from './views/ExtensionGuideView';
 import { JobDiscoveryView } from './views/JobDiscoveryView';
 import { LocalAiControlView } from './views/LocalAiControlView';
@@ -41,11 +44,13 @@ const AppShell: React.FC = () => {
   // Shared live backend state
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
+  const [autopilotConfig, setAutopilotConfig] = useState<AutopilotConfig | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [documents, setDocuments] = useState<ProfileDocument[]>([]);
   const [applications, setApplications] = useState<ApplicationRecord[]>([]);
   const [jobCount, setJobCount] = useState<number>(0);
   const [studioSelectedAppId, setStudioSelectedAppId] = useState<number | null>(null);
+  const [studioInitialTab, setStudioInitialTab] = useState<string | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -69,6 +74,15 @@ const AppShell: React.FC = () => {
       setAiStatus(status);
     } catch {
       setAiStatus(null);
+    }
+  }, []);
+
+  const refreshAutopilotConfig = useCallback(async () => {
+    try {
+      const cfg = await api.getAutopilotConfig();
+      setAutopilotConfig(cfg);
+    } catch {
+      setAutopilotConfig(null);
     }
   }, []);
 
@@ -112,6 +126,7 @@ const AppShell: React.FC = () => {
     await Promise.all([
       refreshHealth(),
       refreshAiStatus(),
+      refreshAutopilotConfig(),
       refreshProfile(),
       refreshDocuments(),
       refreshApplications(),
@@ -120,6 +135,7 @@ const AppShell: React.FC = () => {
   }, [
     refreshHealth,
     refreshAiStatus,
+    refreshAutopilotConfig,
     refreshProfile,
     refreshDocuments,
     refreshApplications,
@@ -130,13 +146,17 @@ const AppShell: React.FC = () => {
     void refreshAll();
   }, [refreshAll]);
 
-  const handleOpenApplicationInStudio = useCallback((appId?: number) => {
+  const handleOpenApplicationInStudio = useCallback((appId?: number, pipelineTab?: string) => {
     if (appId) setStudioSelectedAppId(appId);
+    setStudioInitialTab(pipelineTab ?? null);
     setActiveTab('studio');
   }, []);
 
   const readyAppsCount = applications.filter(
     (a) => a.status === 'ready_to_apply' || a.status === 'awaiting_human_verification'
+  ).length;
+  const exceptionCount = applications.filter(
+    (a) => a.status === 'awaiting_human_verification'
   ).length;
 
   const navItems: Array<{
@@ -145,12 +165,13 @@ const AppShell: React.FC = () => {
     subtitle: string;
     icon: React.ReactNode;
     badge?: string | number;
+    badgeAmber?: boolean;
     dot?: 'green' | 'amber';
   }> = [
     {
       id: 'discover',
       label: 'Job Discovery',
-      subtitle: 'Search & ATS Boards',
+      subtitle: 'Search, ATS & Autopilot',
       icon: <Compass className="h-4.5 w-4.5" />,
       badge: jobCount > 0 ? jobCount : undefined,
     },
@@ -164,9 +185,19 @@ const AppShell: React.FC = () => {
     {
       id: 'studio',
       label: 'Tailoring Studio',
-      subtitle: 'CVs, Letters & Apply',
+      subtitle: exceptionCount > 0 ? `${exceptionCount} Needs Input` : 'QA Audit & Pipeline',
       icon: <FileSpreadsheet className="h-4.5 w-4.5" />,
-      badge: applications.length > 0 ? applications.length : undefined,
+      badge: exceptionCount > 0 ? `${exceptionCount}!` : applications.length > 0 ? applications.length : undefined,
+      badgeAmber: exceptionCount > 0,
+    },
+    {
+      id: 'autopilot',
+      label: 'Autopilot & Accounts',
+      subtitle: 'Guardrails, Portals, Mail',
+      icon: <Bot className="h-4.5 w-4.5" />,
+      badge: autopilotConfig
+        ? `${autopilotConfig.applied_today_count}/${autopilotConfig.daily_apply_limit}`
+        : undefined,
     },
     {
       id: 'ai',
@@ -262,7 +293,9 @@ const AppShell: React.FC = () => {
                       className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                         active
                           ? 'bg-white/20 text-white'
-                          : 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                          : item.badgeAmber
+                            ? 'bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300'
+                            : 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
                       }`}
                     >
                       {item.badge}
@@ -340,7 +373,7 @@ const AppShell: React.FC = () => {
 
         <div className="flex items-center gap-2 px-1 text-[11px] text-slate-500 dark:text-slate-400">
           <Shield className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
-          <span>100% Local Storage · Human-in-the-Loop</span>
+          <span>100% Local · Autonomous + Compliant</span>
         </div>
       </div>
     </div>
@@ -412,9 +445,14 @@ const AppShell: React.FC = () => {
           {activeTab === 'discover' && (
             <JobDiscoveryView
               profile={profile}
+              autopilotConfig={autopilotConfig}
               onJobsChanged={() => void refreshJobCount()}
-              onApplicationsChanged={() => void refreshApplications()}
+              onApplicationsChanged={() => {
+                void refreshApplications();
+                void refreshAutopilotConfig();
+              }}
               onOpenApplicationInStudio={handleOpenApplicationInStudio}
+              onNavigateToAutopilotSettings={() => setActiveTab('autopilot')}
             />
           )}
 
@@ -432,8 +470,19 @@ const AppShell: React.FC = () => {
               applications={applications}
               documents={documents}
               initialSelectedAppId={studioSelectedAppId}
-              onRefreshApplications={refreshApplications}
+              initialPipelineTab={studioInitialTab}
+              onRefreshApplications={async () => {
+                await Promise.all([refreshApplications(), refreshAutopilotConfig()]);
+              }}
               onNavigateToDiscover={() => setActiveTab('discover')}
+            />
+          )}
+
+          {activeTab === 'autopilot' && (
+            <AutopilotAccountsView
+              autopilotConfig={autopilotConfig}
+              onAutopilotConfigUpdated={(cfg) => setAutopilotConfig(cfg)}
+              onApplicationsChanged={refreshApplications}
             />
           )}
 

@@ -322,6 +322,10 @@ class ApplicationOut(BaseModel):
     tailored_intro_letter_pdf_path: Optional[str] = None
     screening_answers_generated_json: dict[str, Any] = Field(default_factory=dict)
     attached_document_ids_json: list[int] = Field(default_factory=list)
+    quality_score: Optional[float] = None
+    quality_passed: bool = False
+    quality_audit_json: dict[str, Any] = Field(default_factory=dict)
+    submission_mode: str = "pending"
     compliance_note: str = ""
     applied_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
@@ -356,6 +360,10 @@ class ApplicationPatchRequest(BaseModel):
     tailored_intro_letter_pdf_path: Optional[str] = None
     screening_answers_generated_json: Optional[Any] = None
     attached_document_ids_json: Optional[list[int]] = None
+    quality_score: Optional[float] = None
+    quality_passed: Optional[bool] = None
+    quality_audit_json: Optional[dict[str, Any]] = None
+    submission_mode: Optional[str] = None
     compliance_note: Optional[str] = None
     applied_at: Optional[datetime] = None
 
@@ -480,6 +488,10 @@ def serialize_application(app: ApplicationRecord) -> ApplicationOut:
             except (TypeError, ValueError):
                 continue
 
+    quality_audit = (
+        app.quality_audit_json if isinstance(app.quality_audit_json, dict) else {}
+    )
+
     return ApplicationOut(
         id=app.id,
         job_id=app.job_id,
@@ -493,6 +505,10 @@ def serialize_application(app: ApplicationRecord) -> ApplicationOut:
         tailored_intro_letter_pdf_path=app.tailored_intro_letter_pdf_path,
         screening_answers_generated_json=screening,
         attached_document_ids_json=attached_ids,
+        quality_score=round(float(app.quality_score), 1) if app.quality_score is not None else None,
+        quality_passed=bool(app.quality_passed),
+        quality_audit_json=quality_audit,
+        submission_mode=app.submission_mode or "pending",
         compliance_note=app.compliance_note or "",
         applied_at=app.applied_at,
         created_at=app.created_at,

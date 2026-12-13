@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  Bot,
   Briefcase,
   Building2,
+  CheckCircle2,
   CheckSquare,
   ChevronDown,
   ChevronUp,
@@ -16,8 +19,10 @@ import {
   MapPin,
   Radar,
   RefreshCw,
+  Rocket,
   RotateCcw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -31,6 +36,10 @@ import { ScoreGauge } from '../components/ScoreGauge';
 import { TagInput } from '../components/TagInput';
 import { useToast } from '../components/Toast';
 import type {
+  AutopilotConfig,
+  AutopilotRunResponse,
+  BatchAutoApplyResponse,
+  JobDiscoverRequest,
   JobDiscoverResponse,
   JobFilterParams,
   JobPosting,
@@ -39,9 +48,11 @@ import type {
 
 interface JobDiscoveryViewProps {
   profile: UserProfile | null;
+  autopilotConfig: AutopilotConfig | null;
   onJobsChanged: () => void;
   onApplicationsChanged: () => void;
-  onOpenApplicationInStudio: (appId?: number) => void;
+  onOpenApplicationInStudio: (appId?: number, pipelineTab?: string) => void;
+  onNavigateToAutopilotSettings: () => void;
 }
 
 const WORK_MODES = [
@@ -110,9 +121,11 @@ function formatRelativeDate(iso: string | null): string {
 
 export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
   profile,
+  autopilotConfig,
   onJobsChanged,
   onApplicationsChanged,
   onOpenApplicationInStudio,
+  onNavigateToAutopilotSettings,
 }) => {
   const toast = useToast();
 
@@ -154,6 +167,27 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
   } | null>(null);
   const [syncedProfileOnce, setSyncedProfileOnce] = useState(false);
 
+  // Phase 2: Full Autopilot Modal & Batch Auto-Apply State
+  const [autopilotModalOpen, setAutopilotModalOpen] = useState(false);
+  const [autopilotMaxApps, setAutopilotMaxApps] = useState(10);
+  const [autopilotIncludeDiscover, setAutopilotIncludeDiscover] = useState(true);
+  const [autopilotDryRun, setAutopilotDryRun] = useState<boolean>(
+    Boolean(autopilotConfig?.dry_run ?? false)
+  );
+  const [runningAutopilot, setRunningAutopilot] = useState(false);
+  const [runningBatchAutoApply, setRunningBatchAutoApply] = useState(false);
+  const [autoApplySummary, setAutoApplySummary] = useState<
+    | ({ mode: 'autopilot' } & AutopilotRunResponse)
+    | ({ mode: 'batch' } & BatchAutoApplyResponse)
+    | null
+  >(null);
+
+  useEffect(() => {
+    if (autopilotConfig) {
+      setAutopilotDryRun(Boolean(autopilotConfig.dry_run));
+    }
+  }, [autopilotConfig]);
+
   // Sync defaults from profile once loaded
   useEffect(() => {
     if (profile && !syncedProfileOnce) {
@@ -165,6 +199,41 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
       setSyncedProfileOnce(true);
     }
   }, [profile, syncedProfileOnce]);
+
+  const buildDiscoverPayload = useCallback((): JobDiscoverRequest => {
+    return {
+      titles,
+      fields,
+      locations,
+      work_modes: workModes,
+      employment_types: employmentTypes,
+      experience_levels: experienceLevels,
+      min_salary: minSalary ? Number(minSalary) : null,
+      keywords: searchQuery.trim() ? [...keywords, searchQuery.trim()] : keywords,
+      posted_within_days: postedWithinDays,
+      sources,
+      company_boards: {
+        greenhouse: greenhouseSlugs,
+        lever: leverSlugs,
+        ashby: ashbySlugs,
+      },
+    };
+  }, [
+    titles,
+    fields,
+    locations,
+    workModes,
+    employmentTypes,
+    experienceLevels,
+    minSalary,
+    searchQuery,
+    keywords,
+    postedWithinDays,
+    sources,
+    greenhouseSlugs,
+    leverSlugs,
+    ashbySlugs,
+  ]);
 
   const fetchStoredJobs = useCallback(async () => {
     setLoadingJobs(true);
@@ -212,7 +281,6 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
     void fetchStoredJobs();
   }, [fetchStoredJobs]);
 
-  // Client-side multi-value refinement when >1 workMode / employmentType / experienceLevel selected
   const filteredJobs = useMemo(() => {
     return jobs.filter((job) => {
       if (workModes.length > 1 && job.work_mode) {
@@ -243,23 +311,7 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
     }
     setDiscovering(true);
     try {
-      const result = await api.discoverJobs({
-        titles,
-        fields,
-        locations,
-        work_modes: workModes,
-        employment_types: employmentTypes,
-        experience_levels: experienceLevels,
-        min_salary: minSalary ? Number(minSalary) : null,
-        keywords: searchQuery.trim() ? [...keywords, searchQuery.trim()] : keywords,
-        posted_within_days: postedWithinDays,
-        sources,
-        company_boards: {
-          greenhouse: greenhouseSlugs,
-          lever: leverSlugs,
-          ashby: ashbySlugs,
-        },
-      });
+      const result = await api.discoverJobs(buildDiscoverPayload());
       setLastDiscoverStats(result);
       setJobs(result.jobs || []);
       setTotalJobs(result.total_matching ?? result.jobs?.length ?? 0);
@@ -273,6 +325,52 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
       toast.error('Online discovery failed', err instanceof Error ? err.message : 'Request failed');
     } finally {
       setDiscovering(false);
+    }
+  };
+
+  const handleRunFullAutopilot = async () => {
+    setRunningAutopilot(true);
+    try {
+      const res = await api.runAutopilot({
+        discover_filters: autopilotIncludeDiscover ? buildDiscoverPayload() : null,
+        max_applications: Math.max(1, autopilotMaxApps),
+        dry_run: autopilotDryRun,
+      });
+      setAutoApplySummary({ mode: 'autopilot', ...res });
+      setAutopilotModalOpen(false);
+      await fetchStoredJobs();
+      onJobsChanged();
+      onApplicationsChanged();
+      toast.success(
+        `Full Autopilot Finished (${res.processed} processed)`,
+        `${res.auto_submitted} auto-submitted · ${res.paused_for_human} paused in Exception Queue · ${res.skipped_low_match_or_quality} skipped by guardrails.`
+      );
+    } catch (err) {
+      toast.error('Full Autopilot failed', err instanceof Error ? err.message : 'Error');
+    } finally {
+      setRunningAutopilot(false);
+    }
+  };
+
+  const handleBatchAutoApplySelected = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    setRunningBatchAutoApply(true);
+    try {
+      const res = await api.batchAutoApply({
+        job_ids: ids,
+      });
+      setAutoApplySummary({ mode: 'batch', ...res });
+      setSelectedIds(new Set());
+      onApplicationsChanged();
+      toast.success(
+        `Batch Auto-Apply Completed (${res.processed} processed)`,
+        `${res.auto_submitted} auto-submitted · ${res.paused_for_human} paused in Exception Queue · ${res.skipped_low_match_or_quality} skipped by guardrails.`
+      );
+    } catch (err) {
+      toast.error('Batch Auto-Apply failed', err instanceof Error ? err.message : 'Error');
+    } finally {
+      setRunningBatchAutoApply(false);
     }
   };
 
@@ -359,8 +457,6 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
       let completed = 0;
       let lastAppId: number | undefined;
 
-      // Process sequentially through /api/ai/batch-tailor so Local AI (16GB GPU / 18GB Mac) never OOMs
-      // and the user sees true real-time progress per job.
       for (const jobId of ids) {
         const job = jobs.find((j) => j.id === jobId);
         setBatchProgress({
@@ -380,7 +476,7 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
           total: ids.length,
           currentLabel:
             completed === ids.length
-              ? 'All CVs & Letters of Introduction tailored!'
+              ? 'All CVs, Letters & AI Quality Audits completed!'
               : `Completed ${completed} of ${ids.length}...`,
         });
       }
@@ -389,7 +485,7 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
       setSelectedIds(new Set());
       toast.success(
         `Batch tailored ${completed} applications`,
-        'Tailored CVs, Letters of Introduction, and PDFs are ready in Tailoring Studio.'
+        'Tailored CVs, Letters of Introduction, PDFs & Quality Audits are ready in Tailoring Studio.'
       );
       window.setTimeout(() => {
         setBatchProgress(null);
@@ -428,19 +524,19 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
       <div className="card p-5 bg-gradient-to-br from-white via-white to-indigo-50/50 dark:from-slate-900 dark:via-slate-900 dark:to-indigo-950/25">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="badge bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300">
                 <Radar className="h-3 w-3" /> Live Multi-Board Aggregator
               </span>
               <span className="badge bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
-                Public APIs + ATS Boards
+                Public APIs + Autonomous Autopilot
               </span>
             </div>
             <h1 className="mt-2 text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
               Job Discovery & Multi-Filter Search Hub
             </h1>
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-              Pull matching roles concurrently from Remotive, Arbeitnow, The Muse, Greenhouse, Lever & Ashby — or clip any LinkedIn/Indeed listing.
+              Discover live roles concurrently, run 1-click Full Autopilot (Discover → Tailor → AI Quality Audit → Auto-Submit un-gated), or clip any LinkedIn/Indeed listing.
             </p>
           </div>
 
@@ -457,17 +553,35 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
               type="button"
               disabled={discovering}
               onClick={() => void handleDiscoverOnline()}
-              className="btn-primary shadow-glow"
+              className="btn-secondary"
             >
               {discovering ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Scanning Boards Online...
+                  Scanning Boards...
                 </>
               ) : (
                 <>
-                  <Radar className="h-4 w-4" />
+                  <Radar className="h-4 w-4 text-indigo-500" />
                   Discover All Matching Jobs Online
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              disabled={runningAutopilot}
+              onClick={() => setAutopilotModalOpen(true)}
+              className="btn-primary shadow-glow bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700"
+            >
+              {runningAutopilot ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Autopilot Running...
+                </>
+              ) : (
+                <>
+                  <Rocket className="h-4 w-4" />
+                  Run Full Autopilot
                 </>
               )}
             </button>
@@ -509,6 +623,134 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
         )}
       </div>
 
+      {/* Live Full Autopilot / Batch Auto-Apply Results Summary */}
+      {autoApplySummary && (
+        <div className="card p-4 border-indigo-300 dark:border-indigo-700 bg-gradient-to-r from-indigo-50/70 via-white to-emerald-50/40 dark:from-indigo-950/35 dark:via-slate-900 dark:to-emerald-950/20 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Bot className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                {autoApplySummary.mode === 'autopilot'
+                  ? 'Full Autopilot Run Results'
+                  : 'Batch Auto-Apply Results'}
+              </h2>
+              {autoApplySummary.dry_run && (
+                <span className="badge bg-violet-100 dark:bg-violet-950/70 text-violet-700 dark:text-violet-300">
+                  Dry-Run Preview
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {autoApplySummary.paused_for_human > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenApplicationInStudio(undefined, 'awaiting_human_verification')
+                  }
+                  className="btn-secondary text-xs py-1 px-2.5 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300"
+                >
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  Open Exception Queue ({autoApplySummary.paused_for_human})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onOpenApplicationInStudio()}
+                className="btn-secondary text-xs py-1 px-2.5"
+              >
+                Open Tailoring Studio
+              </button>
+              <button
+                type="button"
+                onClick={() => setAutoApplySummary(null)}
+                className="btn-ghost p-1"
+                aria-label="Dismiss results"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            {autoApplySummary.mode === 'autopilot' && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/70 p-2.5">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Discovered New
+                </div>
+                <div className="text-lg font-bold text-indigo-600 dark:text-indigo-400">
+                  {autoApplySummary.discovered_new}
+                </div>
+              </div>
+            )}
+            <div className="rounded-lg border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 p-2.5">
+              <div className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                Auto-Submitted
+              </div>
+              <div className="text-lg font-bold text-emerald-700 dark:text-emerald-300">
+                {autoApplySummary.auto_submitted}
+              </div>
+            </div>
+            <div className="rounded-lg border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 p-2.5">
+              <div className="text-[11px] text-amber-800 dark:text-amber-300">
+                Paused in Exception Queue
+              </div>
+              <div className="text-lg font-bold text-amber-800 dark:text-amber-300">
+                {autoApplySummary.paused_for_human}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/70 p-2.5">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Skipped by Match/Quality Guardrail
+              </div>
+              <div className="text-lg font-bold text-slate-700 dark:text-slate-200">
+                {autoApplySummary.skipped_low_match_or_quality}
+              </div>
+            </div>
+          </div>
+
+          {autoApplySummary.results && autoApplySummary.results.length > 0 && (
+            <div className="max-h-40 overflow-y-auto space-y-1.5 pt-1">
+              {autoApplySummary.results.map((item, idx) => (
+                <div
+                  key={`${item.application_id}-${idx}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 px-3 py-2 text-xs"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {item.auto_submitted ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                    ) : item.paused_for_human ? (
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+                    ) : (
+                      <ShieldCheck className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                    )}
+                    <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                      {item.application?.job?.title || item.title || `Application #${item.application_id}`}{' '}
+                      {item.application?.job?.company || item.company
+                        ? `@ ${item.application?.job?.company || item.company}`
+                        : ''}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 max-w-xs truncate">
+                      {item.pause_reason || item.skipped_reason || item.message}
+                    </span>
+                    {item.application_id > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenApplicationInStudio(item.application_id)}
+                        className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline shrink-0"
+                      >
+                        Inspect
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Main Two-Column Layout: Filter Panel + Job List */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* Left Filter Sidebar */}
@@ -537,7 +779,6 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
           </div>
 
           <div className={`${showFiltersMobile ? 'block' : 'hidden xl:block'} space-y-4`}>
-            {/* Job Titles */}
             <TagInput
               label="Job Titles"
               tags={titles}
@@ -547,7 +788,6 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
               compact
             />
 
-            {/* Fields / Industries */}
             <TagInput
               label="Fields / Industries"
               tags={fields}
@@ -557,7 +797,6 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
               compact
             />
 
-            {/* Locations */}
             <TagInput
               label="Locations"
               tags={locations}
@@ -706,7 +945,6 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
               </div>
             </div>
 
-            {/* Extra Keywords */}
             <TagInput
               label="Keywords / Tech Stack"
               tags={keywords}
@@ -867,25 +1105,38 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
                 </span>
                 <button
                   type="button"
-                  disabled={Boolean(batchProgress?.running)}
+                  disabled={Boolean(batchProgress?.running) || runningBatchAutoApply}
                   onClick={() => void handleBatchQueueOnly()}
-                  className="btn-secondary text-xs py-1.5 px-3"
+                  className="btn-secondary text-xs py-1.5 px-2.5"
                 >
                   <Layers className="h-3.5 w-3.5" />
-                  Queue Selected
+                  Queue
                 </button>
                 <button
                   type="button"
-                  disabled={Boolean(batchProgress?.running)}
+                  disabled={Boolean(batchProgress?.running) || runningBatchAutoApply}
                   onClick={() => void handleBatchTailorAndQueue()}
-                  className="btn-primary text-xs py-1.5 px-3.5"
+                  className="btn-secondary text-xs py-1.5 px-3 border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300"
                 >
                   {batchProgress?.running ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <Sparkles className="h-3.5 w-3.5" />
                   )}
-                  Batch Tailor CVs & Queue Applications
+                  Batch Tailor CVs & Queue
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(batchProgress?.running) || runningBatchAutoApply}
+                  onClick={() => void handleBatchAutoApplySelected()}
+                  className="btn-primary text-xs py-1.5 px-3.5 shadow-glow"
+                >
+                  {runningBatchAutoApply ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Rocket className="h-3.5 w-3.5" />
+                  )}
+                  Batch Auto-Apply Selected
                 </button>
               </div>
             )}
@@ -933,7 +1184,7 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
                 No matching jobs yet
               </h3>
               <p className="mt-1 text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                Click <strong>Discover All Matching Jobs Online</strong> to pull live listings from Remotive, Arbeitnow, The Muse, Greenhouse, Lever & Ashby — or paste a LinkedIn/Indeed job.
+                Click <strong>Discover All Matching Jobs Online</strong> or <strong>Run Full Autopilot</strong> to pull live listings — or paste a LinkedIn/Indeed job.
               </p>
               <div className="mt-4 flex flex-wrap justify-center gap-2.5">
                 <button
@@ -1090,6 +1341,160 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
           )}
         </section>
       </div>
+
+      {/* Run Full Autopilot Modal */}
+      {autopilotModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4"
+          onClick={() => !runningAutopilot && setAutopilotModalOpen(false)}
+        >
+          <div
+            className="card w-full max-w-lg overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 px-5 py-4">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white">
+                  <Rocket className="h-4.5 w-4.5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                    Run Full Autonomous Autopilot
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Discover → Tailor CV & Letter → AI Quality Audit → Auto-Submit Un-Gated
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={runningAutopilot}
+                onClick={() => setAutopilotModalOpen(false)}
+                className="btn-ghost p-1.5"
+                aria-label="Close modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {/* Active Guardrails Preview */}
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    Active Autopilot Guardrails
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAutopilotModalOpen(false);
+                      onNavigateToAutopilotSettings();
+                    }}
+                    className="text-indigo-600 dark:text-indigo-400 font-semibold hover:underline"
+                  >
+                    Edit Guardrails
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5 text-[11px]">
+                  <span className="badge bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">
+                    Min Match: {autopilotConfig?.min_match_score ?? 60}%
+                  </span>
+                  <span className="badge bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">
+                    Min Quality Audit: {autopilotConfig?.min_quality_score ?? 75}%
+                  </span>
+                  <span className="badge bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">
+                    Applied Today: {autopilotConfig?.applied_today_count ?? 0} /{' '}
+                    {autopilotConfig?.daily_apply_limit ?? 25}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Max Applications This Run
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={autopilotMaxApps}
+                    onChange={(e) =>
+                      setAutopilotMaxApps(Math.max(1, Number(e.target.value) || 1))
+                    }
+                    className="input-field font-mono text-sm"
+                  />
+                </div>
+                <div className="flex items-end">
+                  <label className="flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer w-full">
+                    <input
+                      type="checkbox"
+                      checked={autopilotDryRun}
+                      onChange={(e) => setAutopilotDryRun(e.target.checked)}
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    Dry-Run Preview (no submit click)
+                  </label>
+                </div>
+              </div>
+
+              <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autopilotIncludeDiscover}
+                  onChange={(e) => setAutopilotIncludeDiscover(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span>
+                  <strong className="text-slate-800 dark:text-slate-200">
+                    Run fresh online job discovery first
+                  </strong>
+                  <span className="block text-slate-500 dark:text-slate-400 mt-0.5">
+                    Uses your current left-sidebar filters & ATS boards before ranking and auto-applying.
+                  </span>
+                </span>
+              </label>
+
+              <div className="rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 p-3 flex items-start gap-2.5 text-xs text-emerald-900 dark:text-emerald-200">
+                <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0 mt-0.5" />
+                <span>
+                  Any job with a CAPTCHA, 2FA/OTP code prompt, login wall, or missing required field is cleanly routed to{' '}
+                  <strong>Needs Your Input (Exception Queue)</strong> while Autopilot continues to the next role.
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 border-t border-slate-200 dark:border-slate-800 px-5 py-3.5 bg-slate-50/70 dark:bg-slate-900/60">
+              <button
+                type="button"
+                disabled={runningAutopilot}
+                onClick={() => setAutopilotModalOpen(false)}
+                className="btn-secondary"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={runningAutopilot}
+                onClick={() => void handleRunFullAutopilot()}
+                className="btn-primary shadow-glow"
+              >
+                {runningAutopilot ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Running Autopilot Pipeline...
+                  </>
+                ) : (
+                  <>
+                    <Rocket className="h-4 w-4" />
+                    {autopilotDryRun ? 'Run Autopilot (Dry-Run)' : 'Launch Full Autopilot'}
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Job Detail Drawer */}
       {activeJob && (

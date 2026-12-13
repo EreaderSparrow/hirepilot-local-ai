@@ -806,3 +806,311 @@ def test_patch_application_syncs_edited_pdfs_on_disk(client: TestClient) -> None
     )
     assert "STUDIO_EDITED_LETTER_MARKER_2026" in intro_text
 
+
+def test_phase2_application_columns_and_sqlite_migration(
+    client: TestClient,
+    tmp_path: Path,
+) -> None:
+    from sqlalchemy import text
+
+    from backend.app.main import ensure_sqlite_schema_upgrades
+
+    # 1. Verify idempotent ALTER TABLE migration on a legacy pre-Phase-2 SQLite table
+    legacy_db_path = tmp_path / "legacy.db"
+    legacy_engine = create_engine(
+        f"sqlite:///{legacy_db_path}",
+        connect_args={"check_same_thread": False},
+    )
+    with legacy_engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE application_records (
+                    id INTEGER PRIMARY KEY,
+                    job_id INTEGER NOT NULL,
+                    status VARCHAR DEFAULT 'queued'
+                )
+                """
+            )
+        )
+        conn.execute(
+            text("INSERT INTO application_records (id, job_id, status) VALUES (1, 10, 'queued')")
+        )
+
+    added_first = ensure_sqlite_schema_upgrades(legacy_engine)
+    assert set(added_first) == {
+        "quality_score",
+        "quality_passed",
+        "quality_audit_json",
+        "submission_mode",
+    }
+    # Second invocation must be completely idempotent
+    assert ensure_sqlite_schema_upgrades(legacy_engine) == []
+
+    with legacy_engine.begin() as conn:
+        row = conn.execute(
+            text(
+                "SELECT status, submission_mode, quality_passed FROM application_records WHERE id = 1"
+            )
+        ).fetchone()
+        assert row is not None
+        assert row[0] == "queued"
+        assert row[1] == "pending"
+    legacy_engine.dispose()
+
+    # 2. Verify ApplicationOut defaults and PATCH support for quality & submission_mode
+    job = client.post(
+        "/api/jobs/clip",
+        json={
+            "title": "Senior Backend Engineer",
+            "company": "Cloudflare",
+            "location": "Remote",
+            "url": "https://boards.greenhouse.io/cloudflare/jobs/1122",
+            "apply_url": "https://boards.greenhouse.io/cloudflare/jobs/1122",
+            "description_text": "Go, Rust, Python distributed edge systems.",
+            "source": "manual_clip",
+            "work_mode": "remote",
+            "employment_type": "full-time",
+        },
+    ).json()
+
+    created_app = client.post("/api/applications", json={"job_id": job["id"]}).json()
+    assert created_app["quality_score"] is None
+    assert created_app["quality_passed"] is False
+    assert created_app["quality_audit_json"] == {}
+    assert created_app["submission_mode"] == "pending"
+
+    audit_payload = {
+        "score": 93.5,
+        "passed": True,
+        "checks": {
+            "grounding": True,
+            "no_placeholders": True,
+            "ats_keywords": True,
+            "pdfs_valid": True,
+            "attachments_ready": True,
+        },
+        "issues": [],
+        "fixes_applied": [],
+    }
+    patched_app = client.patch(
+        f"/api/applications/{created_app['id']}",
+        json={
+            "status": "applied",
+            "quality_score": 93.5,
+            "quality_passed": True,
+            "quality_audit_json": audit_payload,
+            "submission_mode": "auto_submitted",
+        },
+    )
+    assert patched_app.status_code == 200
+    body = patched_app.json()
+    assert body["quality_score"] == 93.5
+    assert body["quality_passed"] is True
+    assert body["quality_audit_json"]["checks"]["grounding"] is True
+    assert body["submission_mode"] == "auto_submitted"
+
+
+def test_inbox_config_password_masking_and_unconfigured_sync(client: TestClient) -> None:
+    initial_cfg = client.get("/api/inbox/config")
+    assert initial_cfg.status_code == 200
+    cfg_data = initial_cfg.json()
+    assert cfg_data["enabled"] is False
+    assert cfg_data["has_password"] is False
+    assert "app_password" not in cfg_data
+
+    # Sync when unconfigured returns graceful synced=False payload
+    unconf_sync = client.post("/api/inbox/sync")
+    assert unconf_sync.status_code == 200
+    assert unconf_sync.json()["synced"] is False
+
+    secret_pw = "xxxx-yyyy-zzzz-wwww"
+    updated_cfg = client.put(
+        "/api/inbox/config",
+        json={
+            "enabled": True,
+            "imap_host": "imap.gmail.com",
+            "imap_port": 993,
+            "email_address": "candidate@example.com",
+            "app_password": secret_pw,
+            "folder": "INBOX",
+            "lookback_days": 21,
+        },
+    )
+    assert updated_cfg.status_code == 200
+    upd_body = updated_cfg.json()
+    assert upd_body["enabled"] is True
+    assert upd_body["has_password"] is True
+    assert upd_body["lookback_days"] == 21
+    assert "app_password" not in upd_body
+    assert secret_pw not in updated_cfg.text
+
+    # Subsequent update omitting app_password preserves stored secret
+    preserve_cfg = client.put("/api/inbox/config", json={"lookback_days": 30})
+    assert preserve_cfg.status_code == 200
+    assert preserve_cfg.json()["has_password"] is True
+    assert preserve_cfg.json()["lookback_days"] == 30
+
+
+def test_inbox_sync_readonly_lifecycle_transitions_and_hard_otp_exclusion(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from email.message import EmailMessage
+    import imaplib
+
+    # Create two tracked jobs & applications:
+    # App 1: Anthropic (starts in 'queued' -> should progress queued -> applied -> interview)
+    # App 2: Stripe (starts in 'offer' -> must NOT be downgraded to 'applied' by a receipt email)
+    anthropic_job = client.post(
+        "/api/jobs/clip",
+        json={
+            "title": "AI Platform Engineer",
+            "company": "Anthropic",
+            "location": "Remote",
+            "url": "https://boards.greenhouse.io/anthropic/jobs/8801",
+            "apply_url": "https://boards.greenhouse.io/anthropic/jobs/8801",
+            "description_text": "Python, FastAPI, distributed LLM inference.",
+            "source": "manual_clip",
+            "work_mode": "remote",
+            "employment_type": "full-time",
+        },
+    ).json()
+    stripe_job = client.post(
+        "/api/jobs/clip",
+        json={
+            "title": "Staff Backend Engineer",
+            "company": "Stripe",
+            "location": "Remote",
+            "url": "https://boards.greenhouse.io/stripe/jobs/8802",
+            "apply_url": "https://boards.greenhouse.io/stripe/jobs/8802",
+            "description_text": "Payment APIs and reliability.",
+            "source": "manual_clip",
+            "work_mode": "remote",
+            "employment_type": "full-time",
+        },
+    ).json()
+
+    app_anthropic = client.post("/api/applications", json={"job_id": anthropic_job["id"]}).json()
+    app_stripe = client.post(
+        "/api/applications",
+        json={"job_id": stripe_job["id"], "status": "offer"},
+    ).json()
+
+    client.put(
+        "/api/inbox/config",
+        json={
+            "enabled": True,
+            "imap_host": "imap.example.com",
+            "imap_port": 993,
+            "email_address": "candidate@example.com",
+            "app_password": "app-password-token",
+            "folder": "INBOX",
+            "lookback_days": 14,
+        },
+    )
+
+    def _build_rfc822(sender: str, subject: str, date_str: str, body: str) -> bytes:
+        msg = EmailMessage()
+        msg["From"] = sender
+        msg["To"] = "candidate@example.com"
+        msg["Subject"] = subject
+        msg["Date"] = date_str
+        msg.set_content(body)
+        return msg.as_bytes()
+
+    raw_messages: dict[str, bytes] = {
+        "1": _build_rfc822(
+            "no-reply@greenhouse.io",
+            "Your Greenhouse security verification code",
+            "Thu, 10 Dec 2026 09:00:00 +0000",
+            "Your one-time verification code for Anthropic application is 739184.",
+        ),
+        "2": _build_rfc822(
+            "security@anthropic.com",
+            "Account update from Anthropic",
+            "Thu, 10 Dec 2026 09:05:00 +0000",
+            "Use this 2FA one-time passcode 552910 to verify your email sign-in.",
+        ),
+        "3": _build_rfc822(
+            '"Anthropic Recruiting" <no-reply@us.greenhouse-mail.io>',
+            "Thank you for applying to Anthropic - AI Platform Engineer",
+            "Fri, 11 Dec 2026 10:00:00 +0000",
+            "Hi! We have received your application for the AI Platform Engineer role at Anthropic.",
+        ),
+        "4": _build_rfc822(
+            "recruiting@anthropic.com",
+            "Interview Invitation: AI Platform Engineer at Anthropic",
+            "Sat, 12 Dec 2026 15:30:00 +0000",
+            "We would love to invite you to an interview and schedule a technical screen.",
+        ),
+        "5": _build_rfc822(
+            '"Stripe Recruiting" <no-reply@greenhouse.io>',
+            "Thank you for applying to Stripe",
+            "Sun, 13 Dec 2026 08:00:00 +0000",
+            "Thank you for your application to Stripe for Staff Backend Engineer.",
+        ),
+    }
+
+    select_calls: list[tuple[str, bool]] = []
+
+    class FakeIMAP4SSL:
+        def __init__(self, host: str, port: int = 993) -> None:
+            self.host = host
+            self.port = port
+
+        def login(self, user: str, password: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"Logged in"]
+
+        def select(self, mailbox: str = "INBOX", readonly: bool = False) -> tuple[str, list[bytes]]:
+            select_calls.append((mailbox, readonly))
+            return "OK", [b"5"]
+
+        def search(self, charset: object, *criteria: str) -> tuple[str, list[bytes]]:
+            return "OK", [b"1 2 3 4 5"]
+
+        def fetch(self, message_set: str, message_parts: str) -> tuple[str, list[object]]:
+            raw = raw_messages[str(message_set)]
+            return "OK", [(b"RFC822", raw)]
+
+        def close(self) -> tuple[str, list[bytes]]:
+            return "OK", [b"Closed"]
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            return "OK", [b"Bye"]
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", FakeIMAP4SSL)
+
+    sync_resp = client.post("/api/inbox/sync")
+    assert sync_resp.status_code == 200
+    sync_body = sync_resp.json()
+
+    # Verify strict readonly=True mailbox selection
+    assert select_calls == [("INBOX", True)]
+
+    assert sync_body["synced"] is True
+    assert sync_body["scanned_count"] == 5
+    # Both OTP/2FA messages (#1 subject match and #2 body match) strictly skipped!
+    assert sync_body["skipped_security_emails"] == 2
+    assert "739184" not in sync_resp.text
+    assert "552910" not in sync_resp.text
+
+    # Anthropic transitioned queued -> applied -> interview; Stripe stayed 'offer' (not downgraded)
+    updates = sync_body["matched_updates"]
+    assert len(updates) == 2
+    assert updates[0]["application_id"] == app_anthropic["id"]
+    assert updates[0]["old_status"] == "queued"
+    assert updates[0]["new_status"] == "applied"
+    assert updates[1]["application_id"] == app_anthropic["id"]
+    assert updates[1]["old_status"] == "applied"
+    assert updates[1]["new_status"] == "interview"
+
+    refreshed_anthropic = client.get(f"/api/applications/{app_anthropic['id']}").json()
+    assert refreshed_anthropic["status"] == "interview"
+    assert refreshed_anthropic["applied_at"] is not None
+    assert "[Inbox Sync]" in refreshed_anthropic["compliance_note"]
+
+    refreshed_stripe = client.get(f"/api/applications/{app_stripe['id']}").json()
+    assert refreshed_stripe["status"] == "offer"
+
+

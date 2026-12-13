@@ -145,6 +145,13 @@
             <span id="detail-attachments" class="mini-tag">0 vault docs</span>
           </div>
 
+          <div id="detail-quality-row" class="quality-row">
+            <span id="detail-quality-badge" class="quality-badge quality-neutral">
+              AI Quality Audit: Not audited
+            </span>
+            <span id="detail-quality-note" class="quality-note hidden"></span>
+          </div>
+
           <div class="pdf-links">
             <a
               id="link-cv-pdf"
@@ -177,6 +184,11 @@
           </div>
         </div>
 
+        <label class="toggle-row auto-submit-toggle">
+          <input id="chk-auto-submit-ungated" type="checkbox" />
+          <span>Auto-Submit if Un-Gated (No CAPTCHA / 2FA / Missing Required Fields)</span>
+        </label>
+
         <div class="btn-stack">
           <button id="btn-autofill" class="btn btn-emerald" type="button" disabled>
             Autofill Current Application Page
@@ -190,7 +202,7 @@
       <!-- Compliance Footer -->
       <footer class="footer">
         <span>100% Local • Human-in-the-Loop</span>
-        <span>Never bypasses CAPTCHAs or auto-submits</span>
+        <span>Never bypasses CAPTCHAs, 2FA, or logins</span>
       </footer>
     </div>
 

@@ -41,9 +41,16 @@ function isRestrictedTabUrl(url) {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.get(["backendUrl"], (stored) => {
+  chrome.storage.local.get(["backendUrl", "autoSubmitIfUngated"], (stored) => {
+    const updates = {};
     if (!stored || !stored.backendUrl) {
-      chrome.storage.local.set({ backendUrl: DEFAULT_BACKEND_URL });
+      updates.backendUrl = DEFAULT_BACKEND_URL;
+    }
+    if (!stored || typeof stored.autoSubmitIfUngated !== "boolean") {
+      updates.autoSubmitIfUngated = false;
+    }
+    if (Object.keys(updates).length > 0) {
+      chrome.storage.local.set(updates);
     }
   });
 });
@@ -73,20 +80,30 @@ chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
   }
 
   if (request.type === "GET_CONFIG") {
-    chrome.storage.local.get(["backendUrl", "selectedAppId"], (stored) => {
-      sendResponse({
-        ok: true,
-        backendUrl: normalizeBackendUrl(stored?.backendUrl),
-        selectedAppId: stored?.selectedAppId || null,
-      });
-    });
+    chrome.storage.local.get(
+      ["backendUrl", "selectedAppId", "autoSubmitIfUngated"],
+      (stored) => {
+        sendResponse({
+          ok: true,
+          backendUrl: normalizeBackendUrl(stored?.backendUrl),
+          selectedAppId: stored?.selectedAppId || null,
+          autoSubmitIfUngated: Boolean(stored?.autoSubmitIfUngated),
+        });
+      }
+    );
     return true;
   }
 
   if (request.type === "SET_CONFIG") {
-    const backendUrl = normalizeBackendUrl(request.backendUrl);
-    chrome.storage.local.set({ backendUrl }, () => {
-      sendResponse({ ok: true, backendUrl });
+    const updates = {};
+    if (request.backendUrl !== undefined) {
+      updates.backendUrl = normalizeBackendUrl(request.backendUrl);
+    }
+    if (typeof request.autoSubmitIfUngated === "boolean") {
+      updates.autoSubmitIfUngated = request.autoSubmitIfUngated;
+    }
+    chrome.storage.local.set(updates, () => {
+      sendResponse({ ok: true, ...updates });
     });
     return true;
   }

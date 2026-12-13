@@ -3,9 +3,20 @@ import type {
   AiStatus,
   ApplicationPatchRequest,
   ApplicationRecord,
+  AuditResponse,
+  AutoApplyResponse,
   AutofillPackage,
+  AutopilotConfig,
+  AutopilotConfigUpdate,
+  AutopilotRunRequest,
+  AutopilotRunResponse,
+  BatchAutoApplyRequest,
+  BatchAutoApplyResponse,
   BatchTailorResponse,
   HealthStatus,
+  InboxConfig,
+  InboxConfigUpdate,
+  InboxSyncResponse,
   JobClipRequest,
   JobDiscoverRequest,
   JobDiscoverResponse,
@@ -14,6 +25,8 @@ import type {
   JobPosting,
   LaunchSessionResponse,
   ParseCvResponse,
+  PortalSessionActionResponse,
+  PortalSessionStatus,
   ProfileDocument,
   PullModelResponse,
   TailorResponse,
@@ -145,7 +158,7 @@ export const api = {
   updateApplication: (appId: number, patch: ApplicationPatchRequest) =>
     request<ApplicationRecord>(`/api/applications/${appId}`, jsonInit('PATCH', patch)),
 
-  // Local AI Engine
+  // Local AI Engine & Quality Self-Auditor
   getAiStatus: () => request<AiStatus>('/api/ai/status'),
   updateAiConfig: (config: AiConfigUpdate) =>
     request<AiStatus>('/api/ai/config', jsonInit('PUT', config)),
@@ -155,10 +168,40 @@ export const api = {
     request<TailorResponse>(`/api/ai/tailor/${jobId}`, { method: 'POST' }),
   batchTailorJobs: (jobIds: number[]) =>
     request<BatchTailorResponse>('/api/ai/batch-tailor', jsonInit('POST', { job_ids: jobIds })),
+  auditApplication: (appId: number) =>
+    request<AuditResponse>(`/api/ai/audit/${appId}`, { method: 'POST' }),
 
-  // Compliant Assisted Apply
+  // Compliant Assisted Apply & Autonomous Autopilot
   prepareAutofill: (appId: number) =>
     request<AutofillPackage>(`/api/assist/prepare-autofill/${appId}`, { method: 'POST' }),
   launchAssistedSession: (appId: number) =>
     request<LaunchSessionResponse>(`/api/assist/launch-session/${appId}`, { method: 'POST' }),
+  getAutopilotConfig: () => request<AutopilotConfig>('/api/assist/autopilot-config'),
+  updateAutopilotConfig: (config: AutopilotConfigUpdate) =>
+    request<AutopilotConfig>('/api/assist/autopilot-config', jsonInit('PUT', config)),
+  autoApply: (appId: number, payload?: { dry_run?: boolean | null }) =>
+    request<AutoApplyResponse>(`/api/assist/auto-apply/${appId}`, jsonInit('POST', payload ?? {})),
+  batchAutoApply: (payload: BatchAutoApplyRequest) =>
+    request<BatchAutoApplyResponse>('/api/assist/batch-auto-apply', jsonInit('POST', payload)),
+  runAutopilot: (payload: AutopilotRunRequest) =>
+    request<AutopilotRunResponse>('/api/assist/autopilot-run', jsonInit('POST', payload)),
+
+  // Persistent Portal Sessions
+  getPortalSessionStatus: () =>
+    request<PortalSessionStatus>('/api/assist/portal-session/status'),
+  openPortalSession: (payload: { url?: string | null; portal_id?: string | null }) =>
+    request<PortalSessionActionResponse>(
+      '/api/assist/portal-session/open',
+      jsonInit('POST', payload)
+    ),
+  closePortalSession: () =>
+    request<PortalSessionActionResponse>('/api/assist/portal-session/close', {
+      method: 'POST',
+    }),
+
+  // Read-Only Email Application Tracker
+  getInboxConfig: () => request<InboxConfig>('/api/inbox/config'),
+  updateInboxConfig: (config: InboxConfigUpdate) =>
+    request<InboxConfig>('/api/inbox/config', jsonInit('PUT', config)),
+  syncInbox: () => request<InboxSyncResponse>('/api/inbox/sync', { method: 'POST' }),
 };

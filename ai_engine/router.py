@@ -1,20 +1,34 @@
-"""FastAPI router for HirePilot Local AI Tailoring, Hardware Advisor & Compliant Assisted Apply."""
+"""FastAPI router for HirePilot Local AI Tailoring, Quality Self-Auditor & Autonomous Autopilot."""
 
 from __future__ import annotations
 
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Body, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from ai_engine.assisted_applier import launch_assisted_session, prepare_autofill_package
+from ai_engine.assisted_applier import (
+    close_portal_login_session,
+    get_portal_session_status,
+    launch_assisted_session,
+    open_portal_login_session,
+    prepare_autofill_package,
+)
+from ai_engine.autopilot import (
+    auto_apply_single,
+    batch_auto_apply,
+    get_autopilot_config_response,
+    run_full_autopilot,
+    save_autopilot_config,
+)
 from ai_engine.local_llm import (
     extract_profile_from_text,
     get_ai_status,
     pull_ollama_model,
     save_ai_config,
 )
+from ai_engine.quality_auditor import audit_application_quality
 from ai_engine.tailor_service import batch_tailor_applications, tailor_job_application
 from backend.app.database import get_db
 
@@ -39,6 +53,36 @@ class ExtractProfileRequest(BaseModel):
 
 class BatchTailorRequest(BaseModel):
     job_ids: list[int] = Field(default_factory=list)
+
+
+class PortalSessionOpenRequest(BaseModel):
+    url: Optional[str] = None
+    portal_id: Optional[str] = None
+
+
+class AutopilotConfigRequest(BaseModel):
+    auto_submit_enabled: Optional[bool] = None
+    min_match_score: Optional[float] = None
+    min_quality_score: Optional[float] = None
+    daily_apply_limit: Optional[int] = None
+    dry_run: Optional[bool] = None
+    auto_tailor_unprepared: Optional[bool] = None
+
+
+class AutoApplySingleRequest(BaseModel):
+    dry_run: Optional[bool] = None
+
+
+class BatchAutoApplyRequest(BaseModel):
+    application_ids: Optional[list[int]] = None
+    job_ids: Optional[list[int]] = None
+    dry_run: Optional[bool] = None
+
+
+class AutopilotRunRequest(BaseModel):
+    discover_filters: Optional[dict[str, Any]] = None
+    max_applications: int = 10
+    dry_run: Optional[bool] = None
 
 
 @router.get("/api/ai/status", tags=["Local AI"])
@@ -78,7 +122,7 @@ async def tailor_single_job_endpoint(
     job_id: int,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Tailor CV, Letter of Introduction, screening answers & ATS PDFs for a single job posting."""
+    """Tailor CV, Letter of Introduction, screening answers, ATS PDFs & Quality Audit for job_id."""
     return await tailor_job_application(db, job_id)
 
 
@@ -89,6 +133,15 @@ async def batch_tailor_jobs_endpoint(
 ) -> dict[str, Any]:
     """Sequentially tailor CVs & Letters of Introduction for multiple jobs without GPU/RAM OOM."""
     return await batch_tailor_applications(db, payload.job_ids)
+
+
+@router.post("/api/ai/audit/{app_id}", tags=["Quality Auditor"])
+async def audit_application_endpoint(
+    app_id: int,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Run two-layer AI CV & Document Quality Self-Auditor (grounding, placeholder fix, PDFs, ATS keywords)."""
+    return await audit_application_quality(db, app_id, use_ai_critic=True)
 
 
 @router.post("/api/assist/prepare-autofill/{app_id}", tags=["Assisted Apply"])
@@ -107,3 +160,83 @@ async def launch_assisted_session_endpoint(
 ) -> dict[str, Any]:
     """Launch visible Playwright browser, pre-fill standard fields, and pause for human verification."""
     return await launch_assisted_session(db, app_id)
+
+
+@router.get("/api/assist/portal-session/status", tags=["Persistent Portal Sessions"])
+async def portal_session_status_endpoint() -> dict[str, Any]:
+    """Return persistent browser profile status, active URLs, and supported career portals."""
+    return get_portal_session_status()
+
+
+@router.post("/api/assist/portal-session/open", tags=["Persistent Portal Sessions"])
+async def portal_session_open_endpoint(
+    payload: Optional[PortalSessionOpenRequest] = Body(default=None),
+) -> dict[str, Any]:
+    """Open a portal login URL in the persistent visible browser so the user signs in once."""
+    req = payload or PortalSessionOpenRequest()
+    return await open_portal_login_session(url=req.url, portal_id=req.portal_id)
+
+
+@router.post("/api/assist/portal-session/close", tags=["Persistent Portal Sessions"])
+async def portal_session_close_endpoint() -> dict[str, Any]:
+    """Close open persistent browser window while keeping browser_profile/ login cookies on disk."""
+    return await close_portal_login_session()
+
+
+@router.get("/api/assist/autopilot-config", tags=["Autonomous Autopilot"])
+async def get_autopilot_config_endpoint(
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return current Autopilot guardrails and today's applied count."""
+    return get_autopilot_config_response(db)
+
+
+@router.put("/api/assist/autopilot-config", tags=["Autonomous Autopilot"])
+async def update_autopilot_config_endpoint(
+    payload: AutopilotConfigRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Update and persist Autopilot guardrails."""
+    updates = payload.model_dump(exclude_none=True)
+    return save_autopilot_config(db, updates)
+
+
+@router.post("/api/assist/auto-apply/{app_id}", tags=["Autonomous Autopilot"])
+async def auto_apply_single_endpoint(
+    app_id: int,
+    payload: Optional[AutoApplySingleRequest] = Body(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Run autonomous multi-step fill & un-gated auto-submit (pausing strictly on any security gate)."""
+    req = payload or AutoApplySingleRequest()
+    return await auto_apply_single(db, app_id=app_id, dry_run=req.dry_run)
+
+
+@router.post("/api/assist/batch-auto-apply", tags=["Autonomous Autopilot"])
+async def batch_auto_apply_endpoint(
+    payload: Optional[BatchAutoApplyRequest] = Body(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Sequentially auto-apply across applications/jobs respecting match, quality & daily limit guardrails."""
+    req = payload or BatchAutoApplyRequest()
+    return await batch_auto_apply(
+        db=db,
+        application_ids=req.application_ids,
+        job_ids=req.job_ids,
+        dry_run=req.dry_run,
+    )
+
+
+@router.post("/api/assist/autopilot-run", tags=["Autonomous Autopilot"])
+async def autopilot_run_endpoint(
+    payload: Optional[AutopilotRunRequest] = Body(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """1-click end-to-end Autopilot: discover -> tailor -> AI quality audit -> batch auto-apply."""
+    req = payload or AutopilotRunRequest()
+    return await run_full_autopilot(
+        db=db,
+        discover_filters=req.discover_filters,
+        max_applications=req.max_applications,
+        dry_run=req.dry_run,
+    )
