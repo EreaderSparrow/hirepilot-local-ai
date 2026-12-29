@@ -18,6 +18,7 @@ import {
   Sliders,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { useBrowserPicker } from '../components/BrowserPicker';
 import { useToast } from '../components/Toast';
 import type {
   AutopilotConfig,
@@ -55,6 +56,7 @@ export const AutopilotAccountsView: React.FC<AutopilotAccountsViewProps> = ({
   onApplicationsChanged,
 }) => {
   const toast = useToast();
+  const { browserConfig, updateBrowserConfig, openPortalWithBrowser } = useBrowserPicker();
 
   // Section A: Autopilot Guardrails
   const [autoSubmitEnabled, setAutoSubmitEnabled] = useState(true);
@@ -233,13 +235,19 @@ export const AutopilotAccountsView: React.FC<AutopilotAccountsViewProps> = ({
     setOpeningPortalId(key);
     setLastPortalMessage(null);
     try {
-      const res = await api.openPortalSession({
-        portal_id: portalId || null,
+      const matched = (portalStatus?.supported_portals || DEFAULT_PORTALS).find((p) => p.id === portalId);
+      const res = await openPortalWithBrowser({
+        portalId: portalId || null,
         url: url || null,
+        title: matched ? `Sign In to ${matched.name}` : 'Open Custom Portal',
       });
-      setLastPortalMessage(res.message || 'Persistent browser tab opened. Sign in normally to save your session cookies locally.');
+      if (!res) return;
+      setLastPortalMessage(res.message || 'Browser tab opened for sign-in.');
       await refreshPortalStatus();
-      toast.success('Persistent browser opened', res.message || 'Sign in normally; cookies stay local.');
+      toast.success(
+        res.browser_name ? `Opened in ${res.browser_name}` : 'Browser opened',
+        res.message || 'Sign in normally; cookies stay local.'
+      );
     } catch (err) {
       toast.error('Could not open portal browser', err instanceof Error ? err.message : 'Error');
     } finally {
@@ -550,6 +558,67 @@ export const AutopilotAccountsView: React.FC<AutopilotAccountsViewProps> = ({
             Close Browser Window (Keep Saved Cookies)
           </button>
         </div>
+
+        {/* Browser Picker Preference Strip */}
+        {browserConfig && (
+          <div className="rounded-xl border border-indigo-200/80 dark:border-indigo-800/70 bg-indigo-50/50 dark:bg-indigo-950/25 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+            <div className="space-y-1">
+              <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <Globe className="h-3.5 w-3.5 text-indigo-500" />
+                Browser Choice for Portal Sign-Ins &amp; Job Links
+              </div>
+              <label className="flex items-center gap-2 text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={browserConfig.ask_every_time}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    void updateBrowserConfig({ ask_every_time: checked }).then((updated) => {
+                      if (updated) {
+                        toast.info(
+                          checked ? 'Browser prompt enabled' : 'Using default browser automatically',
+                          checked
+                            ? 'HirePilot will ask which browser to open on every sign-in and job link.'
+                            : `Links will open directly in ${
+                                updated.browsers.find((b) => b.id === updated.default_browser)?.name ||
+                                updated.default_browser
+                              }.`
+                        );
+                      }
+                    });
+                  }}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <span>Ask me which browser to use every time</span>
+              </label>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-slate-500 dark:text-slate-400">Default:</span>
+              <select
+                value={browserConfig.default_browser}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  void updateBrowserConfig({ default_browser: nextId }).then((updated) => {
+                    if (updated) {
+                      const label =
+                        updated.browsers.find((b) => b.id === nextId)?.name || nextId;
+                      toast.success('Default browser updated', `Default set to ${label}.`);
+                    }
+                  });
+                }}
+                className="input-field py-1 text-xs w-52"
+                aria-label="Default browser for links and sign-ins"
+              >
+                {browserConfig.browsers.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
 
         {/* Profile Status Strip */}
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-3.5 flex flex-wrap items-center gap-2.5 text-xs">

@@ -13,6 +13,8 @@ import type {
   BatchAutoApplyRequest,
   BatchAutoApplyResponse,
   BatchTailorResponse,
+  BrowserConfigUpdate,
+  BrowsersResponse,
   ExternalKeysConfig,
   ExternalKeysConfigUpdate,
   HealthStatus,
@@ -27,6 +29,7 @@ import type {
   JobPosting,
   LaunchSessionResponse,
   LocationAutocompleteResponse,
+  OpenExternalUrlResponse,
   ParseCvResponse,
   PortalSessionActionResponse,
   PortalSessionStatus,
@@ -189,10 +192,14 @@ export const api = {
   runAutopilot: (payload: AutopilotRunRequest) =>
     request<AutopilotRunResponse>('/api/assist/autopilot-run', jsonInit('POST', payload)),
 
-  // Persistent Portal Sessions
+  // Persistent Portal Sessions & Browser Picker
   getPortalSessionStatus: () =>
     request<PortalSessionStatus>('/api/assist/portal-session/status'),
-  openPortalSession: (payload: { url?: string | null; portal_id?: string | null }) =>
+  openPortalSession: (payload: {
+    url?: string | null;
+    portal_id?: string | null;
+    browser_id?: string | null;
+  }) =>
     request<PortalSessionActionResponse>(
       '/api/assist/portal-session/open',
       jsonInit('POST', payload)
@@ -205,6 +212,18 @@ export const api = {
     request<PortalSessionStatus>(
       '/api/assist/portal-session/disconnect',
       jsonInit('POST', { portal_id: portalId })
+    ),
+  getBrowsers: () => request<BrowsersResponse>('/api/assist/browsers'),
+  updateBrowserConfig: (payload: BrowserConfigUpdate) =>
+    request<BrowsersResponse>('/api/assist/browsers/config', jsonInit('PUT', payload)),
+  openExternalUrl: (payload: {
+    url: string;
+    browser_id?: string | null;
+    portal_id?: string | null;
+  }) =>
+    request<OpenExternalUrlResponse>(
+      '/api/assist/open-url',
+      jsonInit('POST', payload)
     ),
 
   // Read-Only Email Application Tracker

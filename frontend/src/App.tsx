@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from './api/client';
+import { BrowserPickerProvider } from './components/BrowserPicker';
 import { ToastProvider } from './components/Toast';
 import type {
   ActiveTab,
@@ -509,7 +510,9 @@ const AppShell: React.FC = () => {
 
 export const App: React.FC = () => (
   <ToastProvider>
-    <AppShell />
+    <BrowserPickerProvider>
+      <AppShell />
+    </BrowserPickerProvider>
   </ToastProvider>
 );
 

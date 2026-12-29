@@ -20,6 +20,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -106,6 +107,314 @@ def _get_generated_dir() -> Path:
     path = Path(getattr(_db_module, "GENERATED_DIR"))
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+_BROWSER_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "brave",
+        "name": "Brave",
+        "subtitle": "Your regular Brave profile (shields, clean job email & saved logins)",
+        "kind": "external",
+        "supports_autopilot_sync": False,
+    },
+    {
+        "id": "firefox",
+        "name": "Mozilla Firefox",
+        "subtitle": "Your regular Firefox profile",
+        "kind": "external",
+        "supports_autopilot_sync": False,
+    },
+    {
+        "id": "chrome",
+        "name": "Google Chrome",
+        "subtitle": "Your regular Chrome profile",
+        "kind": "external",
+        "supports_autopilot_sync": False,
+    },
+    {
+        "id": "edge",
+        "name": "Microsoft Edge",
+        "subtitle": "Your regular Edge profile",
+        "kind": "external",
+        "supports_autopilot_sync": False,
+    },
+)
+
+
+def _find_browser_executable(browser_id: str) -> str | None:
+    """Detect the installed desktop executable path for a supported browser ID."""
+    bid = (browser_id or "").strip().lower()
+    if bid == "brave_isolated":
+        bid = "brave"
+
+    candidates: list[str] = []
+    if sys.platform == "win32":
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        local = os.environ.get("LOCALAPPDATA", "")
+        win_map: dict[str, list[str]] = {
+            "brave": [
+                os.path.join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                os.path.join(pf86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                os.path.join(local, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+            ],
+            "firefox": [
+                os.path.join(pf, "Mozilla Firefox", "firefox.exe"),
+                os.path.join(pf86, "Mozilla Firefox", "firefox.exe"),
+                os.path.join(local, "Mozilla Firefox", "firefox.exe"),
+            ],
+            "chrome": [
+                os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(local, "Google", "Chrome", "Application", "chrome.exe"),
+            ],
+            "edge": [
+                os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+            ],
+        }
+        candidates.extend(win_map.get(bid, []))
+        which_names = {"brave": ["brave"], "firefox": ["firefox"], "chrome": ["chrome"], "edge": ["msedge"]}
+        for name in which_names.get(bid, []):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+    elif sys.platform == "darwin":
+        mac_map: dict[str, list[str]] = {
+            "brave": ["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"],
+            "firefox": ["/Applications/Firefox.app/Contents/MacOS/firefox"],
+            "chrome": ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+            "edge": ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
+        }
+        candidates.extend(mac_map.get(bid, []))
+    else:
+        linux_which: dict[str, list[str]] = {
+            "brave": ["brave-browser", "brave"],
+            "firefox": ["firefox"],
+            "chrome": ["google-chrome", "chromium", "chromium-browser"],
+            "edge": ["microsoft-edge", "microsoft-edge-stable"],
+        }
+        for name in linux_which.get(bid, []):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return str(Path(candidate))
+    return None
+
+
+def detect_installed_browsers() -> list[dict[str, Any]]:
+    """Return available browsers on this machine (regular profiles + isolated HirePilot options)."""
+    browsers: list[dict[str, Any]] = []
+    brave_exe: str | None = None
+
+    for spec in _BROWSER_SPECS:
+        exe = _find_browser_executable(spec["id"])
+        if exe:
+            if spec["id"] == "brave":
+                brave_exe = exe
+            browsers.append(
+                {
+                    "id": spec["id"],
+                    "name": spec["name"],
+                    "subtitle": spec["subtitle"],
+                    "kind": spec["kind"],
+                    "supports_autopilot_sync": spec["supports_autopilot_sync"],
+                    "executable": exe,
+                    "available": True,
+                }
+            )
+            if spec["id"] == "brave":
+                browsers.append(
+                    {
+                        "id": "brave_isolated",
+                        "name": "Brave (HirePilot Isolated Profile)",
+                        "subtitle": "Separate HirePilot Brave profile with local cookie auto-sync",
+                        "kind": "cdp",
+                        "supports_autopilot_sync": True,
+                        "executable": brave_exe,
+                        "available": True,
+                    }
+                )
+
+    browsers.append(
+        {
+            "id": "playwright",
+            "name": "HirePilot Built-In Chromium",
+            "subtitle": "Isolated Playwright persistent profile (Autopilot & cookie sync)",
+            "kind": "playwright",
+            "supports_autopilot_sync": True,
+            "executable": None,
+            "available": True,
+        }
+    )
+    return browsers
+
+
+def _get_browser_config_path(create_dir: bool = True) -> Path:
+    return _get_data_dir(create=create_dir) / "browser_config.json"
+
+
+def load_browser_config() -> dict[str, Any]:
+    """Load persisted browser picker preferences from DATA_DIR / 'browser_config.json'."""
+    browsers = detect_installed_browsers()
+    valid_ids = {b["id"] for b in browsers}
+    fallback_default = "brave" if "brave" in valid_ids else (browsers[0]["id"] if browsers else "playwright")
+    cfg: dict[str, Any] = {
+        "ask_every_time": True,
+        "default_browser": fallback_default,
+    }
+    path = _get_browser_config_path(create_dir=False)
+    if path.exists():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                if "ask_every_time" in raw:
+                    cfg["ask_every_time"] = bool(raw["ask_every_time"])
+                if raw.get("default_browser") and str(raw["default_browser"]) in valid_ids:
+                    cfg["default_browser"] = str(raw["default_browser"])
+        except Exception:
+            pass
+    return cfg
+
+
+def get_browsers_payload() -> dict[str, Any]:
+    """Return detected browsers alongside persisted browser-picker settings."""
+    browsers = detect_installed_browsers()
+    cfg = load_browser_config()
+    return {
+        "browsers": browsers,
+        "ask_every_time": cfg["ask_every_time"],
+        "default_browser": cfg["default_browser"],
+    }
+
+
+def save_browser_config(updates: dict[str, Any]) -> dict[str, Any]:
+    """Persist updated browser-picker preferences and return the full browsers payload."""
+    browsers = detect_installed_browsers()
+    valid_ids = {b["id"] for b in browsers}
+    cfg = load_browser_config()
+    if "ask_every_time" in updates and updates["ask_every_time"] is not None:
+        cfg["ask_every_time"] = bool(updates["ask_every_time"])
+    if "default_browser" in updates and updates["default_browser"]:
+        candidate = str(updates["default_browser"]).strip().lower()
+        if candidate not in valid_ids:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported or unavailable browser_id '{candidate}'. Available: {', '.join(sorted(valid_ids))}",
+            )
+        cfg["default_browser"] = candidate
+    path = _get_browser_config_path(create_dir=True)
+    path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    return {
+        "browsers": browsers,
+        "ask_every_time": cfg["ask_every_time"],
+        "default_browser": cfg["default_browser"],
+    }
+
+
+def _launch_external_browser_url(executable: str, target_url: str) -> None:
+    """Open an http(s) URL directly in the user's installed desktop browser (regular profile)."""
+    if not target_url.lower().startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="Only http(s) URLs can be opened.")
+    subprocess.Popen(
+        [executable, target_url],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+async def _open_url_in_isolated_chromium(
+    executable: str,
+    profile_subdir: str,
+    target_url: str,
+) -> None:
+    """Launch or reuse an isolated Chromium/Brave instance with remote debugging enabled."""
+    if _is_native_chrome_cdp_alive():
+        httpx.put(
+            f"{NATIVE_CHROME_CDP_URL}/json/new?{quote(target_url, safe=':/?&=%+-_.~')}",
+            timeout=2.0,
+        )
+        return
+    profile_dir = _get_data_dir(create=True) / profile_subdir
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.Popen(
+        [
+            executable,
+            f"--user-data-dir={profile_dir}",
+            f"--remote-debugging-port={NATIVE_CHROME_CDP_PORT}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            target_url,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for _ in range(20):
+        if _is_native_chrome_cdp_alive():
+            break
+        await asyncio.sleep(0.25)
+
+
+async def open_external_url(
+    url: str,
+    browser_id: str | None = None,
+    portal_id: str | None = None,
+) -> dict[str, Any]:
+    """Open any http(s) URL (job posting, sign-up, or portal) in the chosen local browser."""
+    target_url = (url or "").strip()
+    if not target_url or not target_url.lower().startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="Provide a valid http(s) 'url'.")
+
+    browsers = detect_installed_browsers()
+    by_id = {b["id"]: b for b in browsers}
+    chosen_id = (browser_id or "").strip().lower() or load_browser_config()["default_browser"]
+    if chosen_id not in by_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Browser '{chosen_id}' is not installed/available on this machine.",
+        )
+
+    chosen = by_id[chosen_id]
+    if portal_id:
+        _SIGNIN_INITIATED_PORTALS.add(portal_id.strip().lower())
+
+    if chosen_id == "playwright":
+        res = await open_portal_login_session(url=target_url, portal_id=portal_id, browser_id="playwright")
+        return {
+            **res,
+            "browser_id": chosen["id"],
+            "browser_name": chosen["name"],
+        }
+
+    if chosen_id == "brave_isolated":
+        exe = str(chosen["executable"])
+        await _open_url_in_isolated_chromium(exe, "brave_profile", target_url)
+        return {
+            "status": "opened",
+            "opened": True,
+            "browser_id": chosen["id"],
+            "browser_name": chosen["name"],
+            "url": target_url,
+            "target_url": target_url,
+            "message": f"Opened in {chosen['name']} (isolated HirePilot profile).",
+        }
+
+    exe = str(chosen["executable"])
+    _launch_external_browser_url(exe, target_url)
+    return {
+        "status": "opened",
+        "opened": True,
+        "browser_id": chosen["id"],
+        "browser_name": chosen["name"],
+        "url": target_url,
+        "target_url": target_url,
+        "message": (
+            f"Opened in {chosen['name']} (your regular profile — uses your existing logins, shields & extensions)."
+        ),
+    }
 
 
 def _should_use_native_chrome() -> bool:
@@ -706,8 +1015,9 @@ async def get_portal_session_status_async() -> dict[str, Any]:
 async def open_portal_login_session(
     url: str | None = None,
     portal_id: str | None = None,
+    browser_id: str | None = None,
 ) -> dict[str, Any]:
-    """Open a portal login URL in genuine Google Chrome (or persistent visible Playwright) so the user signs in once."""
+    """Open a portal login URL in the chosen browser (or persistent visible Playwright/Chrome)."""
     pid = (portal_id or "").strip().lower()
     target_url = (url or "").strip()
     extra_portal_urls = {
@@ -726,6 +1036,48 @@ async def open_portal_login_session(
             status_code=400,
             detail="Provide a valid 'portal_id' (linkedin, indeed, jsearch, adzuna, workday, greenhouse, lever, ashby) or an http(s) 'url'.",
         )
+
+    requested_browser = (browser_id or "").strip().lower()
+    if requested_browser and requested_browser != "playwright":
+        browsers = {b["id"]: b for b in detect_installed_browsers()}
+        chosen = browsers.get(requested_browser)
+        if not chosen:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Browser '{requested_browser}' is not installed/available on this machine.",
+            )
+        if pid:
+            _SIGNIN_INITIATED_PORTALS.add(pid)
+        if requested_browser == "brave_isolated":
+            await _open_url_in_isolated_chromium(str(chosen["executable"]), "brave_profile", target_url)
+            status = await get_portal_session_status_async()
+            return {
+                **status,
+                "status": "opened",
+                "opened": True,
+                "browser_id": chosen["id"],
+                "browser_name": chosen["name"],
+                "url": target_url,
+                "target_url": target_url,
+                "message": (
+                    f"Opened {target_url} in {chosen['name']}. Sign in once — cookies persist in HirePilot's isolated Brave profile."
+                ),
+            }
+        _launch_external_browser_url(str(chosen["executable"]), target_url)
+        status = get_portal_session_status()
+        return {
+            **status,
+            "status": "opened",
+            "opened": True,
+            "browser_id": chosen["id"],
+            "browser_name": chosen["name"],
+            "url": target_url,
+            "target_url": target_url,
+            "message": (
+                f"Opened in {chosen['name']} (your regular profile). "
+                "Your regular browser shields & logins stay untouched; use the HirePilot browser extension there or pick an isolated profile for Autopilot cookie sync."
+            ),
+        }
 
     # Ensure post-login redirect lands cleanly on authenticated Jobs home so login completion unlocks immediately
     if _should_use_native_chrome():

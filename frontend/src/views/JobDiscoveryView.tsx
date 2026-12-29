@@ -32,6 +32,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { useBrowserPicker } from '../components/BrowserPicker';
 import { ClipJobModal } from '../components/ClipJobModal';
 import { ScoreGauge } from '../components/ScoreGauge';
 import {
@@ -240,6 +241,7 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
   onNavigateToAutopilotSettings,
 }) => {
   const toast = useToast();
+  const { openExternalUrl, openPortalWithBrowser } = useBrowserPicker();
 
   // Discovery & multi-filter state
   const [titles, setTitles] = useState<string[]>([]);
@@ -631,17 +633,22 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
   const handleOpenPortalSignIn = async (portalId: string, loginUrl: string) => {
     const label = getPortalDisplayName(portalId);
     setOpeningPortalLogin(portalId);
-    setWatchingPortals((prev) => (prev.includes(portalId) ? prev : [...prev, portalId]));
     try {
-      const res = await api.openPortalSession({ portal_id: portalId, url: loginUrl });
+      const res = await openPortalWithBrowser({
+        portalId,
+        url: loginUrl,
+        title: `Sign In to ${label}`,
+      });
+      if (!res) return;
+      setWatchingPortals((prev) => (prev.includes(portalId) ? prev : [...prev, portalId]));
       const refreshed = await api.getPortalSessionStatus().catch(() => null);
       if (refreshed) applyPortalStatusUpdate(refreshed, false);
       if (!sources.includes(portalId)) {
         setSources((prev) => [...prev, portalId]);
       }
       toast.success(
-        `Opened ${label} in Google Chrome`,
-        res.message || `Sign in once — HirePilot automatically detects login and syncs ${label} jobs for you!`
+        `Opened ${label} in ${res.browser_name || 'browser'}`,
+        res.message || `Sign in once to access ${label}.`
       );
     } catch (err) {
       toast.error('Could not open portal sign-in', err instanceof Error ? err.message : 'Error');
@@ -2408,15 +2415,18 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
                     )}
                   </button>
                   {(activeJob.apply_url || activeJob.url) && (
-                    <a
-                      href={activeJob.apply_url || activeJob.url || '#'}
-                      target="_blank"
-                      rel="noreferrer"
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void openExternalUrl(activeJob.apply_url || activeJob.url || '', {
+                          title: `Open Posting — ${activeJob.company || activeJob.title}`,
+                        })
+                      }
                       className="btn-secondary"
                     >
                       <ExternalLink className="h-4 w-4" />
                       Open Posting
-                    </a>
+                    </button>
                   )}
                 </div>
               </div>

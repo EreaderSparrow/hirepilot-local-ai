@@ -505,9 +505,42 @@ export interface PortalSessionActionResponse {
   profile_initialized?: boolean;
   portal_auth?: Record<string, PortalAuthInfo>;
   authenticated_portals?: string[];
+  browser_id?: string;
+  browser_name?: string;
   url?: string;
   target_url?: string;
   message?: string;
+}
+
+export interface DetectedBrowser {
+  id: string;
+  name: string;
+  subtitle: string;
+  kind: 'external' | 'cdp' | 'playwright' | string;
+  supports_autopilot_sync: boolean;
+  executable: string | null;
+  available: boolean;
+}
+
+export interface BrowsersResponse {
+  browsers: DetectedBrowser[];
+  ask_every_time: boolean;
+  default_browser: string;
+}
+
+export interface BrowserConfigUpdate {
+  ask_every_time?: boolean;
+  default_browser?: string;
+}
+
+export interface OpenExternalUrlResponse {
+  status: string;
+  opened: boolean;
+  browser_id: string;
+  browser_name: string;
+  url: string;
+  target_url: string;
+  message: string;
 }
 
 export interface InboxMatchedUpdate {

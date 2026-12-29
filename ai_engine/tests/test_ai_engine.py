@@ -1391,6 +1391,9 @@ def test_compliance_audit_and_backend_router_integration():
         "/api/assist/portal-session/status",
         "/api/assist/portal-session/open",
         "/api/assist/portal-session/close",
+        "/api/assist/browsers",
+        "/api/assist/browsers/config",
+        "/api/assist/open-url",
         "/api/assist/autopilot-config",
         "/api/assist/auto-apply/{app_id}",
         "/api/assist/batch-auto-apply",
@@ -1402,4 +1405,90 @@ def test_compliance_audit_and_backend_router_integration():
     health_resp = client.get("/api/health")
     assert health_resp.status_code == 200
     assert health_resp.json() == {"status": "ok", "ai_router_loaded": True}
+
+
+def test_browser_picker_config_and_external_launch(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify browser detection, config persistence, URL validation, and Brave launch."""
+    launched_cmds: list[list[str]] = []
+
+    def _fake_find(browser_id: str) -> str | None:
+        return {
+            "brave": r"C:\Fake\Brave\brave.exe",
+            "brave_isolated": r"C:\Fake\Brave\brave.exe",
+            "firefox": r"C:\Fake\Firefox\firefox.exe",
+        }.get(browser_id)
+
+    def _fake_popen(cmd, **kwargs):
+        launched_cmds.append(list(cmd))
+        return SimpleNamespace(pid=4242)
+
+    monkeypatch.setattr(applier_mod, "_find_browser_executable", _fake_find)
+    monkeypatch.setattr(applier_mod.subprocess, "Popen", _fake_popen)
+
+    client = isolated_env.client
+
+    # 1. List detected browsers & default settings (ask_every_time=True, default_browser=brave)
+    res_list = client.get("/api/assist/browsers")
+    assert res_list.status_code == 200
+    body = res_list.json()
+    ids = [b["id"] for b in body["browsers"]]
+    assert ids == ["brave", "brave_isolated", "firefox", "playwright"]
+    assert body["ask_every_time"] is True
+    assert body["default_browser"] == "brave"
+
+    # 2. Persist updated browser picker preference
+    res_cfg = client.put(
+        "/api/assist/browsers/config",
+        json={"ask_every_time": False, "default_browser": "firefox"},
+    )
+    assert res_cfg.status_code == 200
+    assert res_cfg.json()["ask_every_time"] is False
+    assert res_cfg.json()["default_browser"] == "firefox"
+
+    # Restore ask_every_time=True & default_browser=brave
+    res_cfg2 = client.put(
+        "/api/assist/browsers/config",
+        json={"ask_every_time": True, "default_browser": "brave"},
+    )
+    assert res_cfg2.status_code == 200
+    assert res_cfg2.json()["ask_every_time"] is True
+
+    # 3. Open external job posting URL in regular Brave profile
+    res_open = client.post(
+        "/api/assist/open-url",
+        json={"url": "https://www.linkedin.com/jobs/view/12345", "browser_id": "brave"},
+    )
+    assert res_open.status_code == 200
+    open_body = res_open.json()
+    assert open_body["opened"] is True
+    assert open_body["browser_id"] == "brave"
+    assert open_body["browser_name"] == "Brave"
+    assert launched_cmds[-1] == [
+        r"C:\Fake\Brave\brave.exe",
+        "https://www.linkedin.com/jobs/view/12345",
+    ]
+
+    # 4. Open portal sign-in in regular Brave profile
+    res_portal = client.post(
+        "/api/assist/portal-session/open",
+        json={"portal_id": "linkedin", "browser_id": "brave"},
+    )
+    assert res_portal.status_code == 200
+    portal_body = res_portal.json()
+    assert portal_body["opened"] is True
+    assert portal_body["browser_id"] == "brave"
+    assert launched_cmds[-1] == [
+        r"C:\Fake\Brave\brave.exe",
+        "https://www.linkedin.com/login",
+    ]
+
+    # 5. Reject non-http(s) URLs strictly
+    res_bad = client.post(
+        "/api/assist/open-url",
+        json={"url": "javascript:alert(1)", "browser_id": "brave"},
+    )
+    assert res_bad.status_code == 400
+
 

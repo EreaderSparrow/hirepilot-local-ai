@@ -26,6 +26,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { useBrowserPicker } from '../components/BrowserPicker';
 import { ScoreGauge } from '../components/ScoreGauge';
 import { useToast } from '../components/Toast';
 import type {
@@ -140,6 +141,7 @@ export const TailoringStudioView: React.FC<TailoringStudioViewProps> = ({
   onNavigateToDiscover,
 }) => {
   const toast = useToast();
+  const { openExternalUrl } = useBrowserPicker();
   const [pipelineTab, setPipelineTab] = useState<string>(initialPipelineTab || 'all');
   const [selectedAppId, setSelectedAppId] = useState<number | null>(initialSelectedAppId ?? null);
   const [editorTab, setEditorTab] = useState<'cv' | 'intro' | 'docs' | 'screening'>('cv');
@@ -672,15 +674,21 @@ export const TailoringStudioView: React.FC<TailoringStudioViewProps> = ({
                       </div>
                       <div className="flex items-center gap-2">
                         {(selectedApp.job?.apply_url || selectedApp.job?.url) && (
-                          <a
-                            href={selectedApp.job.apply_url || selectedApp.job.url || '#'}
-                            target="_blank"
-                            rel="noreferrer"
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void openExternalUrl(
+                                selectedApp.job?.apply_url || selectedApp.job?.url || '',
+                                {
+                                  title: `Open Portal — ${selectedApp.job?.company || 'Application'}`,
+                                }
+                              )
+                            }
                             className="btn-secondary text-xs py-1 px-2.5"
                           >
                             <ExternalLink className="h-3.5 w-3.5" />
                             Open Portal
-                          </a>
+                          </button>
                         )}
                         <button
                           type="button"
@@ -851,15 +859,21 @@ export const TailoringStudioView: React.FC<TailoringStudioViewProps> = ({
                     </button>
 
                     {(selectedApp.job?.apply_url || selectedApp.job?.url) && (
-                      <a
-                        href={selectedApp.job.apply_url || selectedApp.job.url || '#'}
-                        target="_blank"
-                        rel="noreferrer"
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void openExternalUrl(
+                            selectedApp.job?.apply_url || selectedApp.job?.url || '',
+                            {
+                              title: `Apply — ${selectedApp.job?.company || selectedApp.job?.title || 'Job'}`,
+                            }
+                          )
+                        }
                         className="btn-secondary text-xs"
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
                         Open Job Apply URL
-                      </a>
+                      </button>
                     )}
                   </div>
 

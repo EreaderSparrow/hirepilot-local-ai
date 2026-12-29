@@ -11,11 +11,14 @@ from sqlalchemy.orm import Session
 from ai_engine.assisted_applier import (
     close_portal_login_session,
     disconnect_portal_session,
+    get_browsers_payload,
     get_portal_session_status,
     get_portal_session_status_async,
     launch_assisted_session,
+    open_external_url,
     open_portal_login_session,
     prepare_autofill_package,
+    save_browser_config,
 )
 from ai_engine.autopilot import (
     auto_apply_single,
@@ -59,6 +62,18 @@ class BatchTailorRequest(BaseModel):
 
 class PortalSessionOpenRequest(BaseModel):
     url: Optional[str] = None
+    portal_id: Optional[str] = None
+    browser_id: Optional[str] = None
+
+
+class BrowserConfigRequest(BaseModel):
+    ask_every_time: Optional[bool] = None
+    default_browser: Optional[str] = None
+
+
+class OpenExternalUrlRequest(BaseModel):
+    url: str
+    browser_id: Optional[str] = None
     portal_id: Optional[str] = None
 
 
@@ -178,9 +193,39 @@ async def portal_session_status_endpoint() -> dict[str, Any]:
 async def portal_session_open_endpoint(
     payload: Optional[PortalSessionOpenRequest] = Body(default=None),
 ) -> dict[str, Any]:
-    """Open a portal login URL in the persistent visible browser so the user signs in once."""
+    """Open a portal login URL in the chosen local browser or persistent visible browser."""
     req = payload or PortalSessionOpenRequest()
-    return await open_portal_login_session(url=req.url, portal_id=req.portal_id)
+    return await open_portal_login_session(
+        url=req.url,
+        portal_id=req.portal_id,
+        browser_id=req.browser_id,
+    )
+
+
+@router.get("/api/assist/browsers", tags=["Persistent Portal Sessions"])
+async def list_browsers_endpoint() -> dict[str, Any]:
+    """List installed local desktop browsers and persisted browser-picker settings."""
+    return get_browsers_payload()
+
+
+@router.put("/api/assist/browsers/config", tags=["Persistent Portal Sessions"])
+async def update_browser_config_endpoint(
+    payload: BrowserConfigRequest,
+) -> dict[str, Any]:
+    """Update ask_every_time and default_browser preferences."""
+    return save_browser_config(payload.model_dump(exclude_none=True))
+
+
+@router.post("/api/assist/open-url", tags=["Persistent Portal Sessions"])
+async def open_external_url_endpoint(
+    payload: OpenExternalUrlRequest,
+) -> dict[str, Any]:
+    """Open an external job posting, sign-up, or portal URL in the chosen local browser."""
+    return await open_external_url(
+        url=payload.url,
+        browser_id=payload.browser_id,
+        portal_id=payload.portal_id,
+    )
 
 
 @router.post("/api/assist/portal-session/close", tags=["Persistent Portal Sessions"])
