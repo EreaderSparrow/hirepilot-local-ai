@@ -135,10 +135,63 @@ export interface JobPosting {
   match_score: number | null;
 }
 
+export interface StructuredLocationFilter {
+  street_address?: string;
+  city: string;
+  province_state: string;
+  province_code: string;
+  country: string;
+  country_code: string;
+  postal_code: string;
+  radius_km: number;
+  latitude?: number | null;
+  longitude?: number | null;
+  label?: string;
+}
+
+export interface LocationSuggestion {
+  place_id: string;
+  label: string;
+  street_address: string;
+  city: string;
+  province_state: string;
+  province_code: string;
+  country: string;
+  country_code: string;
+  postal_code: string;
+  latitude: number | null;
+  longitude: number | null;
+  provider: string;
+}
+
+export interface LocationAutocompleteResponse {
+  provider: string;
+  google_maps_connected: boolean;
+  suggestions: LocationSuggestion[];
+}
+
+export interface ExternalKeysConfig {
+  has_google_maps_key: boolean;
+  google_maps_key_source: string;
+  active_geocoder: string;
+  has_jsearch_key: boolean;
+  has_adzuna_keys: boolean;
+}
+
+export interface ExternalKeysConfigUpdate {
+  google_maps_api_key?: string | null;
+  jsearch_api_key?: string | null;
+  adzuna_app_id?: string | null;
+  adzuna_app_key?: string | null;
+}
+
 export interface JobDiscoverRequest {
   titles: string[];
   fields: string[];
   locations: string[];
+  structured_locations?: StructuredLocationFilter[];
+  include_country_remote?: boolean;
+  target_volume?: number;
   work_modes: string[];
   employment_types: string[];
   experience_levels: string[];
@@ -150,6 +203,8 @@ export interface JobDiscoverRequest {
     greenhouse: string[];
     lever: string[];
     ashby: string[];
+    smartrecruiters?: string[];
+    workable?: string[];
   };
 }
 
@@ -158,6 +213,7 @@ export interface JobDiscoverResponse {
   new_count: number;
   total_matching: number;
   source_breakdown: Record<string, unknown>;
+  source_notes?: Record<string, string>;
   jobs: JobPosting[];
 }
 
@@ -168,6 +224,7 @@ export interface JobListResponse {
 
 export interface JobFilterParams {
   search?: string;
+  titles?: string;
   work_mode?: string;
   employment_type?: string;
   experience_level?: string;
@@ -423,22 +480,33 @@ export interface SupportedPortal {
   login_url: string;
 }
 
+export interface PortalAuthInfo {
+  authenticated: boolean;
+  state: 'connected' | 'signing_in' | 'disconnected';
+}
+
 export interface PortalSessionStatus {
   profile_dir: string;
   profile_initialized: boolean;
   session_open: boolean;
   active_urls: string[];
   supported_portals: SupportedPortal[];
+  portal_auth?: Record<string, PortalAuthInfo>;
+  authenticated_portals?: string[];
   message?: string;
 }
 
 export interface PortalSessionActionResponse {
   status?: string;
+  opened?: boolean;
   session_open?: boolean;
   active_urls?: string[];
   profile_dir?: string;
   profile_initialized?: boolean;
+  portal_auth?: Record<string, PortalAuthInfo>;
+  authenticated_portals?: string[];
   url?: string;
+  target_url?: string;
   message?: string;
 }
 

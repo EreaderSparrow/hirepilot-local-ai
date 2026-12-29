@@ -281,7 +281,8 @@ def parse_salary_range(
     default_currency: str = "USD",
 ) -> tuple[Optional[int], Optional[int], str]:
     """Parse annual salary min/max and currency from structured values or salary strings."""
-    currency_map = {"$": "USD", "€": "EUR", "£": "GBP"}
+    dollar_curr = default_currency if default_currency in {"CAD", "AUD"} else "USD"
+    currency_map = {"$": dollar_curr, "€": "EUR", "£": "GBP"}
 
     if isinstance(raw_salary, (int, float)):
         val = int(raw_salary)

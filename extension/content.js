@@ -387,6 +387,178 @@
     };
   }
 
+  function extractSearchResultsJobs() {
+    const hostname = window.location.hostname.toLowerCase();
+    const origin = window.location.origin;
+    const jobs = [];
+    const seenUrls = new Set();
+
+    function pushJob(raw) {
+      const title = cleanText(raw.title || "").split("\n")[0].trim();
+      let href = (raw.url || "").trim();
+      if (!title || !href) return;
+      try {
+        href = new URL(href, origin).href.split("?trk=")[0];
+      } catch {
+        return;
+      }
+      if (seenUrls.has(href)) return;
+      seenUrls.add(href);
+      const company = cleanText(raw.company || "Unknown Company") || "Unknown Company";
+      const location = cleanText(raw.location || "Montréal, QC, Canada") || "Montréal, QC, Canada";
+      const snippet = cleanText(raw.snippet || "").slice(0, 800);
+      const salaryText = cleanText(raw.salary || "");
+      jobs.push({
+        external_id: raw.external_id || href,
+        title,
+        company,
+        location,
+        url: href,
+        apply_url: href,
+        description_text: [snippet, salaryText].filter(Boolean).join("\n") || `${title} at ${company} (${location})`,
+        salary_text: salaryText || undefined,
+        source: raw.source || "browser_clip",
+        work_mode: inferWorkMode(`${location} ${snippet}`),
+        employment_type: inferEmploymentType(`${title} ${salaryText} ${snippet}`),
+      });
+    }
+
+    if (hostname.includes("linkedin.com")) {
+      // 1. LinkedIn 2026 SDUI LazyColumn job cards
+      const sduiCards = document.querySelectorAll('[componentkey^="job-card-component-ref-"]');
+      for (const card of sduiCards) {
+        const ck = card.getAttribute("componentkey") || "";
+        const jobId = ck.replace("job-card-component-ref-", "").trim();
+        if (!jobId) continue;
+        const lines = (card.innerText || "")
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (lines.length < 2) continue;
+        let idx = 0;
+        if (
+          lines.length >= 3 &&
+          (lines[0].startsWith("Selected,") ||
+            lines[0].includes("(Verified job)") ||
+            (lines[1].length >= 4 && lines[0].includes(lines[1])))
+        ) {
+          idx = 1;
+        }
+        const title = (lines[idx] || "").replace(/\s*\(Verified job\)\s*$/i, "").trim();
+        const company = (lines[idx + 1] || "").trim();
+        const location = (lines[idx + 2] || "").trim();
+        const salLine =
+          lines.slice(idx + 3).find((l) => /(\$|CA\$|CAD|USD|€|£|\d+\s*[kK]\b|\/yr|\/hr)/i.test(l)) || "";
+        pushJob({
+          external_id: `li:${jobId}`,
+          source: "linkedin",
+          title,
+          company,
+          location,
+          salary: salLine,
+          snippet: lines.slice(idx).join(" · "),
+          url: `https://www.linkedin.com/jobs/view/${jobId}/`,
+        });
+      }
+
+      // 2. Legacy LinkedIn job cards
+      const cards = document.querySelectorAll(
+        "li[data-occludable-job-id], div.job-card-container, div.base-search-card, li.jobs-search-results__list-item"
+      );
+      for (const card of cards) {
+        const jobId =
+          card.getAttribute("data-occludable-job-id") ||
+          card.getAttribute("data-job-id") ||
+          card.getAttribute("data-entity-urn") ||
+          "";
+        const linkEl = card.querySelector(
+          'a.job-card-container__link, a.job-card-list__title--link, a.base-card__full-link, a[href*="/jobs/view/"]'
+        );
+        const titleEl = card.querySelector(
+          '.job-card-list__title, .base-search-card__title, a.job-card-container__link strong, a[href*="/jobs/view/"]'
+        );
+        const compEl = card.querySelector(
+          ".artdeco-entity-lockup__subtitle, .job-card-container__primary-description, .base-search-card__subtitle"
+        );
+        const locEl = card.querySelector(
+          ".job-card-container__metadata-item, .artdeco-entity-lockup__caption, .job-search-card__location"
+        );
+        const salEl = card.querySelector(
+          ".job-card-container__salary-info, .artdeco-entity-lockup__metadata"
+        );
+        pushJob({
+          external_id: jobId ? `li:${jobId}` : "",
+          source: "linkedin",
+          title: titleEl ? titleEl.innerText || titleEl.textContent : "",
+          company: compEl ? compEl.innerText || compEl.textContent : "",
+          location: locEl ? locEl.innerText || locEl.textContent : "",
+          salary: salEl ? salEl.innerText || salEl.textContent : "",
+          snippet: card.innerText || "",
+          url: linkEl ? linkEl.getAttribute("href") : "",
+        });
+      }
+    } else if (hostname.includes("indeed.com")) {
+      const cards = document.querySelectorAll("div.job_seen_beacon, td.resultContent, [data-jk]");
+      for (const el of cards) {
+        const root = el.closest("div.job_seen_beacon") || el.closest("li") || el;
+        const jkEl = root.querySelector("[data-jk]") || (root.hasAttribute("data-jk") ? root : null);
+        const jk = jkEl ? jkEl.getAttribute("data-jk") : "";
+        const titleEl = root.querySelector("h2.jobTitle span[title], h2.jobTitle a span, h2.jobTitle");
+        const linkEl = root.querySelector("h2.jobTitle a, a.jcs-JobTitle, a[data-jk]");
+        const compEl = root.querySelector('[data-testid="company-name"], span.companyName');
+        const locEl = root.querySelector('[data-testid="text-location"], div.companyLocation');
+        const salEl = root.querySelector('[data-testid="attribute_snippet_testid"], .salary-snippet-container');
+        const snipEl = root.querySelector('.job-snippet, [data-testid="jobsnippet_footer"]');
+        pushJob({
+          external_id: jk ? `indeed:${jk}` : "",
+          source: "indeed",
+          title: titleEl ? titleEl.getAttribute("title") || titleEl.innerText : "",
+          company: compEl ? compEl.innerText : "",
+          location: locEl ? locEl.innerText : "",
+          salary: salEl ? salEl.innerText : "",
+          snippet: snipEl ? snipEl.innerText : "",
+          url: linkEl ? linkEl.getAttribute("href") : jk ? `/viewjob?jk=${jk}` : "",
+        });
+      }
+    } else if (hostname.includes("jobillico.com")) {
+      const cards = document.querySelectorAll("article.card--job, div[class*='job-card'], li[class*='job']");
+      for (const card of cards) {
+        const linkEl = card.querySelector("h2 a, h3 a, a[href*='/see-job/'], a[href*='/voir-offre/']");
+        const compEl = card.querySelector("[class*='company'], .link--company");
+        const locEl = card.querySelector("[class*='location'], [class*='city']");
+        pushJob({
+          source: "jobillico",
+          title: linkEl ? linkEl.innerText : "",
+          company: compEl ? compEl.innerText : "",
+          location: locEl ? locEl.innerText : "Québec, Canada",
+          snippet: card.innerText || "",
+          url: linkEl ? linkEl.getAttribute("href") : "",
+        });
+      }
+    } else if (hostname.includes("jobbank.gc.ca") || hostname.includes("guichetemplois.gc.ca")) {
+      const articles = document.querySelectorAll("article[id^='article-']");
+      for (const art of articles) {
+        const linkEl = art.querySelector("a.resultJobItem");
+        const titleEl = art.querySelector(".noctitle");
+        const compEl = art.querySelector("li.business");
+        const locEl = art.querySelector("li.location");
+        const salEl = art.querySelector("li.salary");
+        pushJob({
+          external_id: art.id ? `jb:${art.id.replace("article-", "")}` : "",
+          source: "jobbank",
+          title: titleEl ? titleEl.innerText : "",
+          company: compEl ? compEl.innerText : "",
+          location: locEl ? locEl.innerText.replace(/^(Location|Lieu)\s*/i, "") : "Québec, Canada",
+          salary: salEl ? salEl.innerText : "",
+          snippet: art.innerText || "",
+          url: linkEl ? linkEl.getAttribute("href").split(";jsessionid=")[0] : "",
+        });
+      }
+    }
+
+    return jobs;
+  }
+
   /* -------------------------------------------------------------------------
    * Passive Security Gate Detection (Read-Only — NEVER Interact or Bypass)
    * Detects CAPTCHAs, 2FA/OTP verification code inputs, and login password walls.
@@ -1356,6 +1528,29 @@
           "success"
         );
         sendResponse({ ok: true, job });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return false;
+    }
+
+    if (message.type === "CLIP_SEARCH_RESULTS_PAGE") {
+      try {
+        const jobs = extractSearchResultsJobs();
+        if (jobs.length === 0) {
+          const single = extractCurrentJob();
+          sendResponse({ ok: true, jobs: [single] });
+        } else {
+          showCopilotToast(
+            "HirePilot Copilot • Search Page Imported",
+            `Captured ${jobs.length} visible job listings from this search page.`,
+            "success"
+          );
+          sendResponse({ ok: true, jobs });
+        }
       } catch (err) {
         sendResponse({
           ok: false,

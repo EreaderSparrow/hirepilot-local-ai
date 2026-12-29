@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Bot,
@@ -70,9 +70,13 @@ export const AutopilotAccountsView: React.FC<AutopilotAccountsViewProps> = ({
   const [portalStatus, setPortalStatus] = useState<PortalSessionStatus | null>(null);
   const [loadingPortals, setLoadingPortals] = useState(true);
   const [openingPortalId, setOpeningPortalId] = useState<string | null>(null);
+  const [disconnectingPortalId, setDisconnectingPortalId] = useState<string | null>(null);
   const [closingBrowser, setClosingBrowser] = useState(false);
   const [customPortalUrl, setCustomPortalUrl] = useState('');
   const [lastPortalMessage, setLastPortalMessage] = useState<string | null>(null);
+  const prevAuthedRef = useRef<Set<string> | null>(null);
+  const onAutopilotConfigUpdatedRef = useRef(onAutopilotConfigUpdated);
+  onAutopilotConfigUpdatedRef.current = onAutopilotConfigUpdated;
 
   // Section C: Read-Only Email Status Tracker
   const [inboxConfig, setInboxConfig] = useState<InboxConfig | null>(null);
@@ -103,6 +107,29 @@ export const AutopilotAccountsView: React.FC<AutopilotAccountsViewProps> = ({
     }
   }, [autopilotConfig, syncAutopilotForm]);
 
+  const applyPortalStatus = useCallback(
+    (st: PortalSessionStatus, isInit = false) => {
+      setPortalStatus(st);
+      const curr = new Set(st.authenticated_portals || []);
+      if (isInit || prevAuthedRef.current === null) {
+        prevAuthedRef.current = curr;
+        return;
+      }
+      for (const pid of curr) {
+        if (!prevAuthedRef.current.has(pid)) {
+          const match = (st.supported_portals || DEFAULT_PORTALS).find((p) => p.id === pid);
+          const name = match?.name || pid;
+          toast.success(
+            `${name} Connected & Unlocked!`,
+            `Your ${name} session is active across Job Discovery and Autopilot.`
+          );
+        }
+      }
+      prevAuthedRef.current = curr;
+    },
+    [toast]
+  );
+
   const loadAll = useCallback(async () => {
     setLoadingPortals(true);
     try {
@@ -114,10 +141,10 @@ export const AutopilotAccountsView: React.FC<AutopilotAccountsViewProps> = ({
 
       if (cfgRes.status === 'fulfilled') {
         syncAutopilotForm(cfgRes.value);
-        onAutopilotConfigUpdated(cfgRes.value);
+        onAutopilotConfigUpdatedRef.current(cfgRes.value);
       }
       if (portalRes.status === 'fulfilled') {
-        setPortalStatus(portalRes.value);
+        applyPortalStatus(portalRes.value, true);
       }
       if (inboxRes.status === 'fulfilled') {
         const ic = inboxRes.value;
@@ -132,11 +159,22 @@ export const AutopilotAccountsView: React.FC<AutopilotAccountsViewProps> = ({
     } finally {
       setLoadingPortals(false);
     }
-  }, [onAutopilotConfigUpdated, syncAutopilotForm]);
+  }, [applyPortalStatus, syncAutopilotForm]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (!portalStatus?.session_open) return;
+    const timer = window.setInterval(() => {
+      void api
+        .getPortalSessionStatus()
+        .then((st) => applyPortalStatus(st, false))
+        .catch(() => null);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [portalStatus?.session_open, applyPortalStatus]);
 
   const handleSaveAutopilot = async () => {
     setSavingAutopilot(true);
@@ -166,11 +204,27 @@ export const AutopilotAccountsView: React.FC<AutopilotAccountsViewProps> = ({
     setLoadingPortals(true);
     try {
       const status = await api.getPortalSessionStatus();
-      setPortalStatus(status);
+      applyPortalStatus(status, false);
     } catch (err) {
       toast.error('Could not check portal session', err instanceof Error ? err.message : 'Error');
     } finally {
       setLoadingPortals(false);
+    }
+  };
+
+  const handleDisconnectPortal = async (portalId: string, portalName: string) => {
+    setDisconnectingPortalId(portalId);
+    try {
+      const st = await api.disconnectPortalSession(portalId);
+      setPortalStatus(st);
+      if (prevAuthedRef.current) {
+        prevAuthedRef.current.delete(portalId);
+      }
+      toast.info(`${portalName} disconnected`, 'Session cleared so you can sign in with another account.');
+    } catch (err) {
+      toast.error(`Could not disconnect ${portalName}`, err instanceof Error ? err.message : 'Error');
+    } finally {
+      setDisconnectingPortalId(null);
     }
   };
 
@@ -534,33 +588,73 @@ export const AutopilotAccountsView: React.FC<AutopilotAccountsViewProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           {portals.map((portal) => {
             const isOpening = openingPortalId === portal.id;
+            const authInfo = portalStatus?.portal_auth?.[portal.id];
+            const isConnected = Boolean(authInfo?.authenticated);
+            const isSigningIn = !isConnected && authInfo?.state === 'signing_in';
             return (
               <div
                 key={portal.id}
-                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/40 p-3.5 flex items-center justify-between gap-3 hover:border-indigo-300 dark:hover:border-indigo-700 transition"
+                className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 transition ${
+                  isConnected
+                    ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50/40 dark:bg-emerald-950/20'
+                    : isSigningIn
+                    ? 'border-amber-300 dark:border-amber-700 bg-amber-50/40 dark:bg-amber-950/20'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/40 hover:border-indigo-300 dark:hover:border-indigo-700'
+                }`}
               >
                 <div className="min-w-0">
-                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                    <Globe className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
-                    {portal.name}
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5 flex-wrap">
+                    {isConnected ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    ) : (
+                      <Globe className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                    )}
+                    <span>{portal.name}</span>
+                    {isConnected && (
+                      <span className="rounded-full bg-emerald-100 dark:bg-emerald-950/80 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                        Connected ✓
+                      </span>
+                    )}
+                    {isSigningIn && (
+                      <span className="rounded-full bg-amber-100 dark:bg-amber-950/80 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-300 animate-pulse">
+                        Signing in…
+                      </span>
+                    )}
                   </div>
                   <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate mt-0.5">
                     {portal.login_url.replace(/^https?:\/\//, '')}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={Boolean(openingPortalId)}
-                  onClick={() => void handleOpenPortal(portal.id, portal.login_url)}
-                  className="btn-secondary text-xs py-1.5 px-2.5 shrink-0"
-                >
-                  {isOpening ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <ExternalLink className="h-3.5 w-3.5 text-indigo-500" />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={Boolean(openingPortalId)}
+                    onClick={() => void handleOpenPortal(portal.id, portal.login_url)}
+                    className="btn-secondary text-xs py-1.5 px-2.5 shrink-0"
+                  >
+                    {isOpening ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ExternalLink className="h-3.5 w-3.5 text-indigo-500" />
+                    )}
+                    {isConnected ? 'Open' : isSigningIn ? 'Focus Tab' : 'Open & Sign In'}
+                  </button>
+                  {isConnected && (
+                    <button
+                      type="button"
+                      disabled={disconnectingPortalId === portal.id}
+                      onClick={() => void handleDisconnectPortal(portal.id, portal.name)}
+                      className="btn-ghost text-xs py-1.5 px-2 text-slate-500 hover:text-rose-600 dark:hover:text-rose-400"
+                      title={`Sign out of ${portal.name}`}
+                    >
+                      {disconnectingPortalId === portal.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        'Sign Out'
+                      )}
+                    </button>
                   )}
-                  Open & Sign In
-                </button>
+                </div>
               </div>
             );
           })}

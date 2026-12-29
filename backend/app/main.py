@@ -11,7 +11,7 @@ from sqlalchemy import Engine, text
 from backend.app import database
 from backend.app import models  # noqa: F401 - register ORM models on Base.metadata
 from backend.app.database import Base
-from backend.app.routers import applications, documents, inbox, jobs, profile
+from backend.app.routers import applications, documents, inbox, jobs, locations, profile
 from backend.app.schemas import HealthResponse
 
 logger = logging.getLogger(__name__)
@@ -92,6 +92,7 @@ app.add_middleware(
 app.include_router(profile.router)
 app.include_router(documents.router)
 app.include_router(jobs.router)
+app.include_router(locations.router)
 app.include_router(applications.router)
 app.include_router(inbox.router)
 

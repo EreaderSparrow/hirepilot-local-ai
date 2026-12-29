@@ -17,12 +17,20 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
+import os
 import re
+import sqlite3
+import subprocess
+import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import HTTPException
+import httpx
 from sqlalchemy.orm import Session
 
 import backend.app.database as _db_module
@@ -32,6 +40,11 @@ from backend.app.models import ApplicationRecord, JobPosting, ProfileDocument, U
 
 # Optional override for isolated unit tests
 BROWSER_PROFILE_DIR: Path | None = None
+NATIVE_CHROME_CDP_PORT: int = 9224
+NATIVE_CHROME_CDP_URL: str = f"http://127.0.0.1:{NATIVE_CHROME_CDP_PORT}"
+
+# Track portals for which the user initiated a sign-in flow in this session
+_SIGNIN_INITIATED_PORTALS: set[str] = set()
 
 # Guard persistent browser context creation/navigation across concurrent requests
 _BROWSER_LOCK = asyncio.Lock()
@@ -95,10 +108,24 @@ def _get_generated_dir() -> Path:
     return path
 
 
+def _should_use_native_chrome() -> bool:
+    """Use genuine installed macOS Google Chrome in live runs; keep Playwright mocks in unit tests."""
+    if BROWSER_PROFILE_DIR is not None or "PYTEST_CURRENT_TEST" in os.environ:
+        return False
+    pw_mod = sys.modules.get("playwright.async_api")
+    if pw_mod is not None and not hasattr(pw_mod, "__file__"):
+        return False
+    if sys.platform == "darwin" and Path("/Applications/Google Chrome.app").exists():
+        return True
+    return False
+
+
 def get_browser_profile_dir(create: bool = False) -> Path:
-    """Resolve persistent Chromium user_data_dir (DATA_DIR / 'browser_profile')."""
+    """Resolve persistent browser profile directory (chrome_profile for native Chrome, browser_profile for tests)."""
     if BROWSER_PROFILE_DIR is not None:
         target = Path(BROWSER_PROFILE_DIR)
+    elif _should_use_native_chrome():
+        target = _get_data_dir(create=create) / "chrome_profile"
     else:
         target = _get_data_dir(create=create) / "browser_profile"
     if create:
@@ -106,9 +133,298 @@ def get_browser_profile_dir(create: bool = False) -> Path:
     return target
 
 
+def _get_verified_portals_path(create_dir: bool = False) -> Path:
+    return get_browser_profile_dir(create=create_dir) / "portal_auth_verified.json"
+
+
+def _load_verified_portals() -> dict[str, bool]:
+    path = _get_verified_portals_path(create_dir=False)
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): bool(v) for k, v in data.items()}
+        except Exception:
+            pass
+    return {}
+
+
+def _save_verified_portal(portal_id: str, is_authed: bool) -> None:
+    try:
+        current = _load_verified_portals()
+        if is_authed:
+            current[portal_id] = True
+        else:
+            current.pop(portal_id, None)
+        path = _get_verified_portals_path(create_dir=True)
+        path.write_text(json.dumps(current, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _is_native_chrome_cdp_alive() -> bool:
+    try:
+        r = httpx.get(f"{NATIVE_CHROME_CDP_URL}/json/version", timeout=0.45)
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def _list_native_chrome_tabs() -> list[dict[str, Any]]:
+    try:
+        r = httpx.get(f"{NATIVE_CHROME_CDP_URL}/json/list", timeout=0.5)
+        if r.status_code == 200 and isinstance(r.json(), list):
+            return [t for t in r.json() if isinstance(t, dict) and t.get("type") == "page"]
+    except Exception:
+        pass
+    return []
+
+
+async def _ensure_native_chrome_running(initial_url: str = "about:blank") -> bool:
+    """Launch genuine macOS Google Chrome via LaunchServices (`open -na`) if not already open."""
+    if _is_native_chrome_cdp_alive():
+        return True
+
+    profile_dir = get_browser_profile_dir(create=True)
+    subprocess.run(
+        [
+            "open",
+            "-na",
+            "Google Chrome",
+            "--args",
+            f"--user-data-dir={profile_dir}",
+            f"--remote-debugging-port={NATIVE_CHROME_CDP_PORT}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            initial_url,
+        ],
+        check=True,
+    )
+    for _ in range(30):
+        if _is_native_chrome_cdp_alive():
+            return True
+        await asyncio.sleep(0.25)
+    return _is_native_chrome_cdp_alive()
+
+
+async def _read_live_cdp_cookie_pairs() -> set[tuple[str, str]]:
+    """Read (domain, cookie_name) pairs in-memory via CDP Storage.getCookies without exposing values."""
+    pairs: set[tuple[str, str]] = set()
+    try:
+        ver_resp = httpx.get(f"{NATIVE_CHROME_CDP_URL}/json/version", timeout=0.5)
+        if ver_resp.status_code != 200:
+            return pairs
+        ws_url = str(ver_resp.json().get("webSocketDebuggerUrl") or "").strip()
+        if not ws_url:
+            return pairs
+        import websockets
+
+        async with websockets.connect(ws_url, open_timeout=1.0, close_timeout=0.5) as ws:
+            await ws.send(json.dumps({"id": 1, "method": "Storage.getCookies"}))
+            raw_msg = await asyncio.wait_for(ws.recv(), timeout=1.2)
+            payload = json.loads(raw_msg)
+            cookies = (payload.get("result") or {}).get("cookies") or []
+            for c in cookies:
+                if isinstance(c, dict):
+                    dom = str(c.get("domain") or "").lower()
+                    name = str(c.get("name") or "")
+                    if dom and name:
+                        pairs.add((dom, name))
+    except Exception:
+        pass
+    return pairs
+
+
+def _read_sqlite_cookie_pairs(profile_dir: Path) -> set[tuple[str, str]]:
+    """Read persisted (host_key, name) pairs from Default/Cookies SQLite (values never read)."""
+    pairs: set[tuple[str, str]] = set()
+    db_path = profile_dir / "Default" / "Cookies"
+    if not db_path.exists():
+        return pairs
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        try:
+            rows = conn.execute("SELECT lower(host_key), name FROM cookies").fetchall()
+            for host, name in rows:
+                if host and name:
+                    pairs.add((str(host), str(name)))
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return pairs
+
+
+def _evaluate_portal_auth_states(
+    cookie_pairs: set[tuple[str, str]],
+    active_urls: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Determine live connected / signing_in / disconnected state for each supported portal."""
+    persisted_verified = _load_verified_portals()
+
+    def _has_cookie(domain_substr: str, names: set[str]) -> bool:
+        return any(domain_substr in dom and name in names for dom, name in cookie_pairs)
+
+    def _has_any_domain_cookie(domain_substr: str) -> bool:
+        return any(domain_substr in dom for dom, _ in cookie_pairs)
+
+    lower_urls = [u.lower() for u in active_urls]
+
+    # 1. LinkedIn detection
+    li_login_tab = any(
+        "linkedin.com" in u and any(seg in u for seg in ("/login", "/uas/login", "/checkpoint", "/authwall"))
+        for u in lower_urls
+    )
+    li_redirect_done = any("linkedin.com" in u and "from=hirepilot_auth" in u for u in lower_urls)
+    li_feed_tab = any(
+        "linkedin.com" in u
+        and any(seg in u for seg in ("/feed", "/mynetwork", "/messaging", "/notifications"))
+        and not any(seg in u for seg in ("/login", "/uas/login", "/checkpoint", "/authwall"))
+        for u in lower_urls
+    )
+    li_cookie_ok = _has_cookie("linkedin.com", {"li_at", "li_rm"})
+    li_connected = bool(li_cookie_ok or li_redirect_done or (li_feed_tab and "linkedin" in _SIGNIN_INITIATED_PORTALS))
+    if li_connected:
+        _save_verified_portal("linkedin", True)
+    elif persisted_verified.get("linkedin") and _has_any_domain_cookie("linkedin.com") and not li_login_tab:
+        li_connected = True
+
+    # 2. Indeed / Indeed Canada detection
+    ind_login_tab = any(
+        ("secure.indeed.com" in u and "/auth" in u) or ("indeed.com" in u and "/account/login" in u)
+        for u in lower_urls
+    )
+    ind_redirect_done = any(
+        "indeed.com" in u
+        and "from=hirepilot_auth" in u
+        and "secure.indeed.com" not in u
+        and "/account/login" not in u
+        and "/auth" not in u
+        for u in lower_urls
+    )
+    ind_cookie_ok = _has_cookie("indeed.com", {"SHOE", "SOCK", "PPID", "ENC_PPID", "MY_SESSION", "PASSPORT"})
+    ind_connected = bool(ind_cookie_ok or ind_redirect_done)
+    if ind_connected:
+        _save_verified_portal("indeed", True)
+    elif persisted_verified.get("indeed") and _has_any_domain_cookie("indeed.com") and not ind_login_tab:
+        ind_connected = True
+
+    # 3. Google-for-Jobs / Jobillico / RapidAPI JSearch ("jsearch") & Adzuna Canada ("adzuna")
+    ext_keys: dict[str, str] = {}
+    try:
+        from backend.app.routers.locations import load_external_keys
+
+        ext_keys = load_external_keys()
+    except Exception:
+        ext_keys = {}
+
+    js_login_tab = any(
+        "accounts.google.com" in u or ("rapidapi.com" in u and "/auth" in u)
+        for u in lower_urls
+    )
+    js_redirect_done = any("google." in u and "from=hirepilot_auth" in u for u in lower_urls)
+    js_cookie_ok = (
+        bool(ext_keys.get("jsearch_api_key"))
+        or _has_cookie("google.", {"SID", "HSID", "SSID", "__Secure-1PSID", "__Secure-3PSID"})
+    )
+    js_connected = bool(
+        js_cookie_ok
+        or js_redirect_done
+        or (persisted_verified.get("jsearch") and not js_login_tab)
+    )
+    if js_cookie_ok or js_redirect_done:
+        _save_verified_portal("jsearch", True)
+
+    adz_login_tab = any(
+        "developer.adzuna.com/login" in u or ("adzuna." in u and "from=hirepilot_login" in u)
+        for u in lower_urls
+    )
+    adz_dev_authed_tab = any(
+        "developer.adzuna.com/admin" in u and "/login" not in u
+        for u in lower_urls
+    )
+    adz_cookie_ok = (
+        bool(ext_keys.get("adzuna_app_id") and ext_keys.get("adzuna_app_key"))
+        or _has_cookie("adzuna.", {"adz_u", "adzuna_user", "uid", "remember_me", "_adzuna_developer_session"})
+    )
+    adz_connected = bool(
+        adz_cookie_ok
+        or adz_dev_authed_tab
+        or persisted_verified.get("adzuna")
+    )
+    if adz_cookie_ok or adz_dev_authed_tab:
+        _save_verified_portal("adzuna", True)
+
+    # 4. Other portals (Workday, Greenhouse, Lever, Ashby)
+    other_defs = {
+        "workday": ("myworkday", ("/login", "/signin")),
+        "greenhouse": ("greenhouse.io", ("/users/sign_in", "/login")),
+        "lever": ("lever.co", ("/signin", "/login")),
+        "ashby": ("ashbyhq.com", ("/signin", "/login")),
+    }
+
+    result: dict[str, dict[str, Any]] = {
+        "linkedin": {
+            "authenticated": li_connected,
+            "state": "connected" if li_connected else ("signing_in" if li_login_tab else "disconnected"),
+        },
+        "indeed": {
+            "authenticated": ind_connected,
+            "state": "connected" if ind_connected else ("signing_in" if ind_login_tab else "disconnected"),
+        },
+        "jsearch": {
+            "authenticated": js_connected,
+            "state": "connected" if js_connected else ("signing_in" if js_login_tab else "disconnected"),
+        },
+        "adzuna": {
+            "authenticated": adz_connected,
+            "state": "connected" if adz_connected else ("signing_in" if adz_login_tab else "disconnected"),
+        },
+    }
+
+    for pid, (dom_key, login_segs) in other_defs.items():
+        on_login = any(dom_key in u and any(s in u for s in login_segs) for u in lower_urls)
+        past_login = any(dom_key in u and not any(s in u for s in login_segs) for u in lower_urls)
+        connected = bool((past_login and pid in _SIGNIN_INITIATED_PORTALS) or persisted_verified.get(pid))
+        if past_login and pid in _SIGNIN_INITIATED_PORTALS:
+            _save_verified_portal(pid, True)
+        result[pid] = {
+            "authenticated": connected,
+            "state": "connected" if connected else ("signing_in" if on_login else "disconnected"),
+        }
+
+    return result
+
+
 async def _acquire_visible_persistent_page() -> Any:
-    """Acquire a new visible tab inside the shared persistent browser context (headless=False)."""
+    """Acquire a new visible tab inside the persistent browser context (headless=False)."""
     from playwright.async_api import async_playwright
+
+    # Live macOS Native Google Chrome path via CDP (preserves Google Sign-In, Passkeys & native Keychain)
+    if _should_use_native_chrome():
+        existing_ctx = _PERSISTENT_SESSION.get("context")
+        if existing_ctx is not None and _is_native_chrome_cdp_alive():
+            try:
+                return await existing_ctx.new_page()
+            except Exception:
+                await _reset_persistent_state_unlocked(close_native_chrome=False)
+
+        await _ensure_native_chrome_running("about:blank")
+        pw = await async_playwright().start()
+        try:
+            browser = await pw.chromium.connect_over_cdp(
+                NATIVE_CHROME_CDP_URL,
+                no_defaults=True,
+            )
+        except TypeError:
+            browser = await pw.chromium.connect_over_cdp(NATIVE_CHROME_CDP_URL)
+        context = browser.contexts[0] if browser.contexts else await browser.new_context()
+        page = await context.new_page()
+        _PERSISTENT_SESSION["playwright"] = pw
+        _PERSISTENT_SESSION["browser"] = browser
+        _PERSISTENT_SESSION["context"] = context
+        _PERSISTENT_SESSION["is_cdp"] = True
+        return page
 
     existing_ctx = _PERSISTENT_SESSION.get("context")
     if existing_ctx is not None:
@@ -116,7 +432,6 @@ async def _acquire_visible_persistent_page() -> Any:
             page = await existing_ctx.new_page()
             return page
         except Exception:
-            # Context was closed externally by the user; reset cleanly and relaunch
             await _reset_persistent_state_unlocked()
 
     pw = await async_playwright().start()
@@ -137,6 +452,7 @@ async def _acquire_visible_persistent_page() -> Any:
     _PERSISTENT_SESSION["playwright"] = pw
     _PERSISTENT_SESSION["browser"] = browser
     _PERSISTENT_SESSION["context"] = context
+    _PERSISTENT_SESSION["is_cdp"] = False
     _ACTIVE_SESSIONS.append(
         {
             "playwright": pw,
@@ -148,7 +464,10 @@ async def _acquire_visible_persistent_page() -> Any:
     return page
 
 
-async def _reset_persistent_state_unlocked() -> None:
+async def _reset_persistent_state_unlocked(close_native_chrome: bool = True) -> None:
+    is_cdp = bool(_PERSISTENT_SESSION.get("is_cdp")) or (
+        _should_use_native_chrome() and _is_native_chrome_cdp_alive()
+    )
     ctx = _PERSISTENT_SESSION.get("context")
     browser = _PERSISTENT_SESSION.get("browser")
     pw = _PERSISTENT_SESSION.get("playwright")
@@ -156,6 +475,33 @@ async def _reset_persistent_state_unlocked() -> None:
     _PERSISTENT_SESSION["context"] = None
     _PERSISTENT_SESSION["browser"] = None
     _PERSISTENT_SESSION["playwright"] = None
+    _PERSISTENT_SESSION["is_cdp"] = False
+
+    if is_cdp:
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception:
+                pass
+        if pw is not None:
+            try:
+                await pw.stop()
+            except Exception:
+                pass
+        if close_native_chrome and _is_native_chrome_cdp_alive():
+            try:
+                ver_resp = httpx.get(f"{NATIVE_CHROME_CDP_URL}/json/version", timeout=0.5)
+                ws_url = str(ver_resp.json().get("webSocketDebuggerUrl") or "") if ver_resp.status_code == 200 else ""
+                if ws_url:
+                    import websockets
+
+                    async with websockets.connect(ws_url, open_timeout=1.0, close_timeout=0.5) as ws:
+                        await ws.send(json.dumps({"id": 99, "method": "Browser.close"}))
+                        await asyncio.sleep(0.25)
+            except Exception:
+                profile_dir = get_browser_profile_dir(create=False)
+                subprocess.run(["pkill", "-f", f"user-data-dir={profile_dir}"], check=False)
+        return
 
     for obj in (ctx, browser):
         if obj is not None:
@@ -187,28 +533,40 @@ async def _reset_persistent_state_unlocked() -> None:
 
 
 def get_portal_session_status() -> dict[str, Any]:
-    """Return current persistent browser profile & active portal session status."""
+    """Return current persistent browser profile, open tabs, and per-portal login status."""
     profile_dir = get_browser_profile_dir(create=False)
     try:
         profile_initialized = profile_dir.exists() and any(profile_dir.iterdir())
     except Exception:
         profile_initialized = False
 
-    ctx = _PERSISTENT_SESSION.get("context")
     active_urls: list[str] = []
     session_open = False
 
-    if ctx is not None:
-        try:
-            pages = getattr(ctx, "pages", None)
-            if isinstance(pages, list):
-                for p in pages:
-                    u = str(getattr(p, "url", "") or "").strip()
-                    if u and u != "about:blank":
-                        active_urls.append(u)
-            session_open = True
-        except Exception:
-            session_open = False
+    if _should_use_native_chrome() and _is_native_chrome_cdp_alive():
+        tabs = _list_native_chrome_tabs()
+        session_open = len(tabs) > 0
+        for tab in tabs:
+            u = str(tab.get("url") or "").strip()
+            if u and u != "about:blank" and not u.startswith("chrome://"):
+                active_urls.append(u)
+    else:
+        ctx = _PERSISTENT_SESSION.get("context")
+        if ctx is not None:
+            try:
+                pages = getattr(ctx, "pages", None)
+                if isinstance(pages, list):
+                    for p in pages:
+                        u = str(getattr(p, "url", "") or "").strip()
+                        if u and u != "about:blank":
+                            active_urls.append(u)
+                session_open = True
+            except Exception:
+                session_open = False
+
+    cookie_pairs = _read_sqlite_cookie_pairs(profile_dir) if profile_initialized else set()
+    portal_auth = _evaluate_portal_auth_states(cookie_pairs, active_urls)
+    authenticated_portals = [pid for pid, info in portal_auth.items() if info.get("authenticated")]
 
     return {
         "profile_dir": str(profile_dir),
@@ -216,28 +574,264 @@ def get_portal_session_status() -> dict[str, Any]:
         "session_open": session_open,
         "active_urls": active_urls,
         "supported_portals": list(SUPPORTED_PORTALS),
+        "portal_auth": portal_auth,
+        "authenticated_portals": authenticated_portals,
     }
+
+
+async def _inspect_open_tabs_for_auth_and_keys() -> None:
+    """Passively check open RapidAPI / Adzuna tabs to auto-save API keys or detect modal sign-in."""
+    if not (_should_use_native_chrome() and _is_native_chrome_cdp_alive()):
+        return
+    tabs = _list_native_chrome_tabs()
+    if not tabs:
+        return
+    try:
+        import websockets
+        from backend.app.routers.locations import save_external_keys
+    except Exception:
+        return
+
+    for tab in tabs:
+        u = str(tab.get("url") or "").lower()
+        ws_url = str(tab.get("webSocketDebuggerUrl") or "").strip()
+        if not ws_url:
+            continue
+
+        # 1. Auto-capture RapidAPI JSearch x-rapidapi-key once user signs into RapidAPI
+        if "rapidapi.com" in u and "/auth" not in u:
+            try:
+                async with websockets.connect(ws_url, open_timeout=0.6, close_timeout=0.4) as ws:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "id": 1,
+                                "method": "Runtime.evaluate",
+                                "params": {
+                                    "expression": r"""(() => {
+                                        const txt = document.documentElement?.innerHTML || '';
+                                        const m = txt.match(/\b([0-9a-f]{20,}msh[0-9a-f]{10,}jsn[0-9a-f]{10,})\b/i);
+                                        return m ? m[1] : '';
+                                    })()""",
+                                    "returnByValue": True,
+                                },
+                            }
+                        )
+                    )
+                    resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=0.8))
+                    key_val = str(((resp.get("result") or {}).get("result") or {}).get("value") or "").strip()
+                    if key_val:
+                        save_external_keys({"jsearch_api_key": key_val})
+                        _save_verified_portal("jsearch", True)
+            except Exception:
+                pass
+
+        # 2. Auto-capture Adzuna Developer App ID & App Key if user signed into developer.adzuna.com
+        elif "developer.adzuna.com/admin" in u and "/login" not in u:
+            try:
+                async with websockets.connect(ws_url, open_timeout=0.6, close_timeout=0.4) as ws:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "id": 1,
+                                "method": "Runtime.evaluate",
+                                "params": {
+                                    "expression": r"""(() => {
+                                        const body = document.body?.innerText || '';
+                                        const idMatch = body.match(/\b([0-9a-f]{8})\b/i);
+                                        const keyMatch = body.match(/\b([0-9a-f]{32})\b/i);
+                                        return idMatch && keyMatch ? (idMatch[1] + ':' + keyMatch[1]) : '';
+                                    })()""",
+                                    "returnByValue": True,
+                                },
+                            }
+                        )
+                    )
+                    resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=0.8))
+                    pair_val = str(((resp.get("result") or {}).get("result") or {}).get("value") or "").strip()
+                    if ":" in pair_val:
+                        aid, akey = pair_val.split(":", 1)
+                        save_external_keys({"adzuna_app_id": aid, "adzuna_app_key": akey})
+                        _save_verified_portal("adzuna", True)
+            except Exception:
+                pass
+
+        # 3. Detect free job-seeker modal sign-in completion on www.adzuna.ca
+        elif "adzuna.ca" in u and "adzuna" in _SIGNIN_INITIATED_PORTALS:
+            try:
+                async with websockets.connect(ws_url, open_timeout=0.6, close_timeout=0.4) as ws:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "id": 1,
+                                "method": "Runtime.evaluate",
+                                "params": {
+                                    "expression": """(() => {
+                                        if (document.readyState !== 'complete') return false;
+                                        const loginLink = document.querySelector('a[data-ua-intention="login"]');
+                                        const logoutOrMy = document.querySelector('a[data-ua-intention="logout"], a[href*="/my/"]');
+                                        return Boolean(logoutOrMy) || (loginLink === null && Boolean(document.querySelector('header, nav')));
+                                    })()""",
+                                    "returnByValue": True,
+                                },
+                            }
+                        )
+                    )
+                    resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=0.8))
+                    is_signed_in = bool(((resp.get("result") or {}).get("result") or {}).get("value"))
+                    if is_signed_in:
+                        _save_verified_portal("adzuna", True)
+            except Exception:
+                pass
+
+
+async def get_portal_session_status_async() -> dict[str, Any]:
+    """Async status check enriching persisted cookies with real-time in-memory CDP cookies."""
+    if _should_use_native_chrome() and _is_native_chrome_cdp_alive():
+        await _inspect_open_tabs_for_auth_and_keys()
+    base = get_portal_session_status()
+    if _should_use_native_chrome() and _is_native_chrome_cdp_alive():
+        live_pairs = await _read_live_cdp_cookie_pairs()
+        if live_pairs or base["active_urls"]:
+            disk_pairs = _read_sqlite_cookie_pairs(Path(base["profile_dir"]))
+            merged = disk_pairs | live_pairs
+            portal_auth = _evaluate_portal_auth_states(merged, base["active_urls"])
+            base["portal_auth"] = portal_auth
+            base["authenticated_portals"] = [
+                pid for pid, info in portal_auth.items() if info.get("authenticated")
+            ]
+    return base
 
 
 async def open_portal_login_session(
     url: str | None = None,
     portal_id: str | None = None,
 ) -> dict[str, Any]:
-    """Open a portal login URL in the persistent visible browser so the user signs in once."""
+    """Open a portal login URL in genuine Google Chrome (or persistent visible Playwright) so the user signs in once."""
+    pid = (portal_id or "").strip().lower()
     target_url = (url or "").strip()
-    if not target_url and portal_id:
-        pid = portal_id.strip().lower()
+    extra_portal_urls = {
+        "jsearch": "https://accounts.google.com/ServiceLogin?hl=en&continue=https%3A%2F%2Fwww.google.ca%2Fsearch%3Fq%3Djobs%2Bin%2BMontr%25C3%25A9al%252C%2BQC%26udm%3D8%26from%3Dhirepilot_auth",
+        "adzuna": "https://www.adzuna.ca/search?w=Montr%C3%A9al&from=hirepilot_login",
+    }
+    if not target_url and pid:
         matched = next((p for p in SUPPORTED_PORTALS if p["id"] == pid), None)
         if matched:
             target_url = matched["login_url"]
+        elif pid in extra_portal_urls:
+            target_url = extra_portal_urls[pid]
 
     if not target_url or not target_url.lower().startswith(("http://", "https://")):
         raise HTTPException(
             status_code=400,
-            detail="Provide a valid 'portal_id' (linkedin, indeed, workday, greenhouse, lever, ashby) or an http(s) 'url'.",
+            detail="Provide a valid 'portal_id' (linkedin, indeed, jsearch, adzuna, workday, greenhouse, lever, ashby) or an http(s) 'url'.",
         )
 
+    # Ensure post-login redirect lands cleanly on authenticated Jobs home so login completion unlocks immediately
+    if _should_use_native_chrome():
+        if pid == "indeed" or "indeed.com/account/login" in target_url.lower() or "secure.indeed.com/auth" in target_url.lower():
+            pid = pid or "indeed"
+            target_url = "https://ca.indeed.com/account/login?hl=en_CA&co=CA&continue=https%3A%2F%2Fca.indeed.com%2Fjobs%3Fl%3DMontr%25C3%25A9al%252C%2BQC%26from%3Dhirepilot_auth"
+        elif pid == "linkedin" or "linkedin.com/login" in target_url.lower():
+            pid = pid or "linkedin"
+            target_url = "https://www.linkedin.com/login?session_redirect=https%3A%2F%2Fwww.linkedin.com%2Fjobs%2F%3Ffrom%3Dhirepilot_auth"
+        elif pid == "jsearch" and "rapidapi.com" not in target_url.lower():
+            target_url = extra_portal_urls["jsearch"]
+        elif pid == "adzuna" and "developer.adzuna.com" not in target_url.lower():
+            target_url = extra_portal_urls["adzuna"]
+
+    if pid:
+        _SIGNIN_INITIATED_PORTALS.add(pid)
+
     async with _BROWSER_LOCK:
+        if _should_use_native_chrome():
+            try:
+                was_alive = _is_native_chrome_cdp_alive()
+                if not was_alive:
+                    await _ensure_native_chrome_running(target_url)
+                else:
+                    # Reuse existing portal tab if already open, else open one clean tab via CDP
+                    domain_hint = {
+                        "linkedin": "linkedin.com",
+                        "indeed": "indeed.com",
+                        "jsearch": "accounts.google.com" if "accounts.google.com" in target_url else "rapidapi.com",
+                        "adzuna": "adzuna.",
+                    }.get(pid, "")
+                    tabs = _list_native_chrome_tabs()
+                    existing_tab = next(
+                        (t for t in tabs if domain_hint and domain_hint in str(t.get("url") or "").lower()),
+                        None,
+                    )
+                    opened_tab: dict[str, Any] | None = None
+                    if existing_tab and existing_tab.get("id"):
+                        httpx.get(f"{NATIVE_CHROME_CDP_URL}/json/activate/{existing_tab['id']}", timeout=1.0)
+                        opened_tab = existing_tab
+                    else:
+                        new_resp = httpx.put(
+                            f"{NATIVE_CHROME_CDP_URL}/json/new?{quote(target_url, safe=':/?&=%+-_.~')}",
+                            timeout=2.0,
+                        )
+                        if new_resp.status_code == 200:
+                            opened_tab = new_resp.json()
+                    subprocess.run(
+                        ["osascript", "-e", 'tell application "Google Chrome" to activate'],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+
+                    # For Adzuna Canada, automatically pop open the navbar Login modal so the user can sign in right away
+                    if pid == "adzuna" and "adzuna.ca" in target_url:
+                        await asyncio.sleep(1.3)
+                        adz_tabs = _list_native_chrome_tabs()
+                        adz_tab = opened_tab or next((t for t in adz_tabs if "adzuna.ca" in str(t.get("url") or "")), None)
+                        ws_url = str((adz_tab or {}).get("webSocketDebuggerUrl") or "")
+                        if ws_url:
+                            try:
+                                import websockets
+
+                                async with websockets.connect(ws_url, open_timeout=0.8, close_timeout=0.4) as ws:
+                                    await ws.send(
+                                        json.dumps(
+                                            {
+                                                "id": 1,
+                                                "method": "Runtime.evaluate",
+                                                "params": {
+                                                    "expression": "document.querySelector('a[data-ua-intention=\"login\"]')?.click()",
+                                                },
+                                            }
+                                        )
+                                    )
+                                    await asyncio.sleep(0.15)
+                            except Exception:
+                                pass
+
+                status = await get_portal_session_status_async()
+                if target_url not in status["active_urls"] and not status["active_urls"]:
+                    status["active_urls"].append(target_url)
+                return {
+                    **status,
+                    "status": "opened",
+                    "opened": True,
+                    "url": target_url,
+                    "target_url": target_url,
+                    "message": (
+                        "Opened in a native Google Chrome window (supports Email, Google Sign-In, and Passkeys). "
+                        "As soon as you finish signing in, HirePilot automatically detects your session and unlocks Job Discovery!"
+                    ),
+                }
+            except Exception as exc:
+                err_hint = str(exc).splitlines()[0][:180] if str(exc) else "Could not launch Google Chrome"
+                status = get_portal_session_status()
+                return {
+                    **status,
+                    "status": "fallback",
+                    "opened": False,
+                    "url": target_url,
+                    "target_url": target_url,
+                    "message": f"Could not launch native Google Chrome ({err_hint}).",
+                }
+
         try:
             page = await _acquire_visible_persistent_page()
             await page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
@@ -271,6 +865,73 @@ async def open_portal_login_session(
                     "or sign in directly in your regular Chrome browser with the HirePilot Browser Copilot extension."
                 ),
             }
+
+
+async def disconnect_portal_session(portal_id: str) -> dict[str, Any]:
+    """Clear verified state & domain cookies for a specific portal so the user can switch accounts."""
+    pid = (portal_id or "").strip().lower()
+    _SIGNIN_INITIATED_PORTALS.discard(pid)
+    _save_verified_portal(pid, False)
+
+    domain_match = {
+        "linkedin": "linkedin.com",
+        "indeed": "indeed.com",
+        "jsearch": "google.",
+        "adzuna": "adzuna.",
+        "workday": "myworkday",
+        "greenhouse": "greenhouse.io",
+        "lever": "lever.co",
+        "ashby": "ashbyhq.com",
+    }.get(pid, "")
+
+    if domain_match and _should_use_native_chrome():
+        if _is_native_chrome_cdp_alive():
+            for tab in _list_native_chrome_tabs():
+                tab_url = str(tab.get("url") or "").lower()
+                tab_id = str(tab.get("id") or "")
+                if tab_id and domain_match in tab_url:
+                    try:
+                        httpx.get(f"{NATIVE_CHROME_CDP_URL}/json/close/{tab_id}", timeout=0.5)
+                    except Exception:
+                        pass
+            try:
+                ver_resp = httpx.get(f"{NATIVE_CHROME_CDP_URL}/json/version", timeout=0.5)
+                ws_url = str(ver_resp.json().get("webSocketDebuggerUrl") or "") if ver_resp.status_code == 200 else ""
+                if ws_url:
+                    import websockets
+
+                    async with websockets.connect(ws_url, open_timeout=1.0, close_timeout=0.5) as ws:
+                        await ws.send(json.dumps({"id": 1, "method": "Storage.getCookies"}))
+                        msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=1.2))
+                        req_id = 2
+                        for c in (msg.get("result") or {}).get("cookies") or []:
+                            if domain_match in str(c.get("domain") or "").lower():
+                                await ws.send(
+                                    json.dumps(
+                                        {
+                                            "id": req_id,
+                                            "method": "Network.deleteCookies",
+                                            "params": {"name": c.get("name"), "domain": c.get("domain")},
+                                        }
+                                    )
+                                )
+                                req_id += 1
+            except Exception:
+                pass
+        else:
+            db_path = get_browser_profile_dir(create=False) / "Default" / "Cookies"
+            if db_path.exists():
+                try:
+                    conn = sqlite3.connect(str(db_path), timeout=0.5)
+                    try:
+                        conn.execute("DELETE FROM cookies WHERE lower(host_key) LIKE ?", (f"%{domain_match}%",))
+                        conn.commit()
+                    finally:
+                        conn.close()
+                except Exception:
+                    pass
+
+    return await get_portal_session_status_async()
 
 
 async def close_portal_login_session() -> dict[str, Any]:
@@ -603,11 +1264,21 @@ async def _detect_page_gates_readonly(
     except Exception:
         pass
 
-    # Passively inspect CAPTCHA / anti-bot widget selectors (read-only count check!)
+    # Passively inspect CAPTCHA / anti-bot widget selectors (only count visible widgets, never hidden containers!)
     for sel in _VERIFICATION_SELECTORS:
         try:
-            cnt = await page.locator(sel).count()
+            loc = page.locator(sel)
+            cnt = await loc.count()
             if cnt > 0:
+                first_loc = loc.first
+                visible = True
+                if hasattr(first_loc, "is_visible"):
+                    try:
+                        visible = await first_loc.is_visible()
+                    except Exception:
+                        visible = True
+                if not visible:
+                    continue
                 captcha_detected = True
                 low_s = sel.lower()
                 if "recaptcha" in low_s:

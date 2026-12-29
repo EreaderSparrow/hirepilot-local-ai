@@ -1114,3 +1114,267 @@ def test_inbox_sync_readonly_lifecycle_transitions_and_hard_otp_exclusion(
     assert refreshed_stripe["status"] == "offer"
 
 
+def test_structured_location_autocomplete_google_maps_and_canada_postal(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Verify initial config masks secrets and defaults to canada_osm_hybrid
+    cfg0 = client.get("/api/locations/config")
+    assert cfg0.status_code == 200
+    assert cfg0.json()["has_google_maps_key"] is False
+    assert cfg0.json()["active_geocoder"] == "canada_osm_hybrid"
+
+    # 2. Offline / mocked fallback: Canadian FSA ("H3B 4W5") & "Montréal" resolve via built-in gazetteer/postal index
+    def _offline_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={})
+
+    real_async_client = httpx.AsyncClient
+
+    def _offline_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(_offline_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _offline_client)
+
+    ac_postal = client.get("/api/locations/autocomplete", params={"q": "H3B 4W5", "country": "CA"})
+    assert ac_postal.status_code == 200
+    postal_items = ac_postal.json()["suggestions"]
+    assert len(postal_items) >= 1
+    assert postal_items[0]["city"] == "Montréal"
+    assert postal_items[0]["province_code"] == "QC"
+    assert postal_items[0]["country_code"] == "CA"
+    assert postal_items[0]["postal_code"] == "H3B 4W5"
+
+    ac_city = client.get("/api/locations/autocomplete", params={"q": "Montreal"})
+    assert ac_city.status_code == 200
+    assert any(s["city"] == "Montréal" and s["province_code"] == "QC" for s in ac_city.json()["suggestions"])
+
+    # 3. Connect Google Maps API Key via PUT /api/locations/config & verify Google Places Autocomplete + Details
+    secret_gmaps = "AIzaSyTestSecretKey12345"
+    put_cfg = client.put(
+        "/api/locations/config",
+        json={"google_maps_api_key": secret_gmaps, "jsearch_api_key": "rapid-test-key"},
+    )
+    assert put_cfg.status_code == 200
+    assert put_cfg.json()["has_google_maps_key"] is True
+    assert put_cfg.json()["has_jsearch_key"] is True
+    assert put_cfg.json()["active_geocoder"] == "google_maps"
+    assert secret_gmaps not in put_cfg.text
+
+    def _gmaps_handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if "maps.googleapis.com/maps/api/place/autocomplete/json" in u:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "OK",
+                    "predictions": [
+                        {
+                            "place_id": "ChIJDbdkHFQayUwR7-8fITgxTmU",
+                            "description": "1000 Rue De La Gauchetière Ouest, Montréal, QC H3B 4W5, Canada",
+                        }
+                    ],
+                },
+            )
+        if "maps.googleapis.com/maps/api/place/details/json" in u:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "OK",
+                    "result": {
+                        "formatted_address": "1000 Rue De La Gauchetière Ouest, Montréal, QC H3B 4W5, Canada",
+                        "geometry": {"location": {"lat": 45.4982, "lng": -73.5665}},
+                        "address_components": [
+                            {"long_name": "1000", "short_name": "1000", "types": ["street_number"]},
+                            {"long_name": "Rue De La Gauchetière Ouest", "short_name": "Rue De La Gauchetière O", "types": ["route"]},
+                            {"long_name": "Montréal", "short_name": "Montréal", "types": ["locality"]},
+                            {"long_name": "Québec", "short_name": "QC", "types": ["administrative_area_level_1"]},
+                            {"long_name": "Canada", "short_name": "CA", "types": ["country"]},
+                            {"long_name": "H3B 4W5", "short_name": "H3B 4W5", "types": ["postal_code"]},
+                        ],
+                    },
+                },
+            )
+        return httpx.Response(200, json={})
+
+    def _gmaps_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(_gmaps_handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _gmaps_client)
+
+    ac_gmaps = client.get("/api/locations/autocomplete", params={"q": "1000 Gauchetiere", "country": "CA"})
+    assert ac_gmaps.status_code == 200
+    g_body = ac_gmaps.json()
+    assert g_body["provider"] == "google_maps"
+    assert g_body["google_maps_connected"] is True
+    first = g_body["suggestions"][0]
+    assert first["street_address"] == "1000 Rue De La Gauchetière Ouest"
+    assert first["city"] == "Montréal"
+    assert first["province_code"] == "QC"
+    assert first["country_code"] == "CA"
+    assert first["postal_code"] == "H3B 4W5"
+
+
+def test_canada_quebec_parsers_bilingual_matching_and_batch_clip(
+    client: TestClient,
+) -> None:
+    from backend.app.schemas import JobDiscoverRequest, StructuredLocationFilter
+    from backend.app.services.job_discovery import (
+        matches_discovery_filters,
+        parse_jobbank_html,
+        parse_jsearch_payload,
+        parse_smartrecruiters_payload,
+        parse_workday_payload,
+    )
+
+    sample_jb_html = """
+    <article class="action-buttons" id="article-50942393">
+      <a class="resultJobItem" href="/jobsearch/jobposting/50942393;jsessionid=ABC?source=searchresults">
+        <h3 class="title">
+          <span class="telework">Hybrid</span>
+          <span class="job-source"><span class="wb-inv">Québec Placement en ligne</span></span>
+          <span class="noctitle">développeur logiciel full stack</span>
+        </h3>
+        <ul class="list-unstyled">
+          <li class="date">December 18, 2026</li>
+          <li class="business">La Presse</li>
+          <li class="location"><span class="wb-inv">Location</span>Montréal (QC)</li>
+          <li class="salary">Salary $48.00 to $62.00 hourly</li>
+        </ul>
+      </a>
+    </article>
+    """
+    jb_jobs = parse_jobbank_html(sample_jb_html)
+    assert len(jb_jobs) == 1
+    assert jb_jobs[0]["source"] == "jobbank"
+    assert jb_jobs[0]["company"] == "La Presse"
+    assert jb_jobs[0]["location"] == "Montréal, QC, Canada"
+    assert jb_jobs[0]["work_mode"] == "hybrid"
+    assert jb_jobs[0]["salary_min"] == 96000
+    assert jb_jobs[0]["salary_max"] == 124000
+    assert jb_jobs[0]["salary_currency"] == "CAD"
+    assert jb_jobs[0]["url"] == "https://www.jobbank.gc.ca/jobsearch/jobposting/50942393"
+
+    # Bilingual FR/EN title + Greater Montréal structured location matching
+    req_mtl = JobDiscoverRequest(
+        titles=["Software Developer"],
+        structured_locations=[
+            StructuredLocationFilter(
+                city="Montréal",
+                province_state="Québec",
+                province_code="QC",
+                country="Canada",
+                country_code="CA",
+                radius_km=25,
+            )
+        ],
+        include_country_remote=True,
+    )
+    assert matches_discovery_filters(jb_jobs[0], req_mtl) is True
+
+    # Greater Montréal suburb (Laval) matches when radius_km >= 15
+    laval_job = {**jb_jobs[0], "location": "Laval, QC, Canada"}
+    assert matches_discovery_filters(laval_job, req_mtl) is True
+
+    # Canada-wide remote matches when include_country_remote=True, while US-only remote is rejected!
+    ca_remote = {**jb_jobs[0], "location": "Remote - Canada", "work_mode": "remote"}
+    us_remote = {**jb_jobs[0], "location": "Remote - US", "work_mode": "remote"}
+    assert matches_discovery_filters(ca_remote, req_mtl) is True
+    assert matches_discovery_filters(us_remote, req_mtl) is False
+
+    # SmartRecruiters, Workday, and JSearch (LinkedIn + Indeed) parsers
+    sr = parse_smartrecruiters_payload(
+        {
+            "content": [
+                {
+                    "id": "741234",
+                    "name": "AI Gameplay Programmer",
+                    "company": {"identifier": "Ubisoft2", "name": "Ubisoft Montreal"},
+                    "location": {"city": "Montréal", "region": "QC", "country": "ca", "hybrid": True},
+                    "department": {"label": "Engineering"},
+                    "typeOfEmployment": {"label": "Full-time"},
+                    "releasedDate": "2026-12-18T10:00:00Z",
+                }
+            ]
+        },
+        "Ubisoft2",
+    )
+    assert len(sr) == 1 and sr[0]["salary_currency"] == "CAD" and sr[0]["work_mode"] == "hybrid"
+
+    wd = parse_workday_payload(
+        {
+            "jobPostings": [
+                {
+                    "title": "Ingénieur IA / Data Engineer",
+                    "externalPath": "/job/Montreal/Ingenieur-IA_R12345",
+                    "locationsText": "Montréal, QC",
+                    "bulletFields": ["R12345", "Temps plein"],
+                }
+            ]
+        },
+        {"tenant": "desjardins", "wd": "wd10", "site": "Desjardins", "company": "Desjardins"},
+    )
+    assert len(wd) == 1 and wd[0]["ats_type"] == "workday" and wd[0]["salary_currency"] == "CAD"
+
+    js = parse_jsearch_payload(
+        {
+            "data": [
+                {
+                    "job_id": "li-999",
+                    "job_title": "Full Stack Developer",
+                    "employer_name": "Hopper",
+                    "job_publisher": "LinkedIn",
+                    "job_city": "Montreal",
+                    "job_state": "QC",
+                    "job_country": "CA",
+                    "job_apply_link": "https://ca.linkedin.com/jobs/view/999",
+                    "job_description": "React, TypeScript, Python.",
+                },
+                {
+                    "job_id": "ind-888",
+                    "job_title": "Backend Python Developer",
+                    "employer_name": "Coveo",
+                    "job_publisher": "Indeed",
+                    "job_city": "Montréal",
+                    "job_state": "QC",
+                    "job_country": "CA",
+                    "job_apply_link": "https://ca.indeed.com/viewjob?jk=888",
+                    "job_description": "Python, FastAPI, AWS.",
+                },
+            ]
+        }
+    )
+    assert [x["source"] for x in js] == ["linkedin", "indeed"]
+
+    # Bulk search-page clip endpoint (/api/jobs/clip-batch)
+    batch_clip = client.post(
+        "/api/jobs/clip-batch",
+        json={
+            "jobs": [
+                {
+                    "title": "Senior Python Engineer",
+                    "company": "Coveo",
+                    "location": "Montréal, QC, Canada",
+                    "url": "https://ca.indeed.com/viewjob?jk=mtl101",
+                    "source": "indeed",
+                    "salary_text": "$135,000 - $165,000",
+                },
+                {
+                    "title": "ML Platform Engineer",
+                    "company": "Cohere",
+                    "location": "Montréal, QC, Canada",
+                    "url": "https://www.linkedin.com/jobs/view/mtl202",
+                    "source": "linkedin",
+                },
+            ]
+        },
+    )
+    assert batch_clip.status_code == 200
+    bc_body = batch_clip.json()
+    assert bc_body["imported_count"] == 2
+    assert bc_body["new_count"] == 2
+    assert bc_body["jobs"][0]["salary_currency"] == "CAD"
+
+
+

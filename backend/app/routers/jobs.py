@@ -1,6 +1,7 @@
 """Job discovery, rich multi-filter querying, manual/extension clipping, and deletion endpoints."""
 
 import logging
+import re
 from datetime import timedelta
 from typing import Optional
 from urllib.parse import urlparse
@@ -13,8 +14,11 @@ from sqlalchemy.orm import Session
 
 from backend.app.database import get_db
 from backend.app.models import JobPosting, utcnow
+from backend.app.routers.locations import fold_accents
 from backend.app.routers.profile import get_or_create_singleton_profile
 from backend.app.schemas import (
+    JobBatchClipRequest,
+    JobBatchClipResponse,
     JobClipRequest,
     JobDiscoverRequest,
     JobDiscoverResponse,
@@ -26,7 +30,10 @@ from backend.app.schemas import (
 )
 from backend.app.services.job_discovery import (
     HTTP_HEADERS,
-    discover_and_persist_jobs,
+    METRO_CLUSTERS,
+    TITLE_TOKEN_STOPWORDS,
+    _expand_bilingual_titles,
+    discover_and_persist_jobs_with_notes,
     normalize_source_key,
 )
 from backend.app.services.job_scoring import (
@@ -51,19 +58,22 @@ async def discover_jobs(
     payload: Optional[JobDiscoverRequest] = Body(default=None),
     db: Session = Depends(get_db),
 ) -> JobDiscoverResponse:
-    """Concurrently discover, normalize, score, filter, and persist live public jobs."""
+    """Concurrently discover, normalize, score, filter, and persist live jobs."""
     req = payload or JobDiscoverRequest()
     profile = get_or_create_singleton_profile(db)
-    fetched_count, new_count, source_breakdown, jobs = await discover_and_persist_jobs(
-        db=db,
-        req=req,
-        profile=profile,
+    fetched_count, new_count, source_breakdown, jobs, source_notes = (
+        await discover_and_persist_jobs_with_notes(
+            db=db,
+            req=req,
+            profile=profile,
+        )
     )
     return JobDiscoverResponse(
         fetched_count=fetched_count,
         new_count=new_count,
         total_matching=len(jobs),
         source_breakdown=source_breakdown,
+        source_notes=source_notes,
         jobs=[serialize_job(j) for j in jobs],
     )
 
@@ -71,6 +81,7 @@ async def discover_jobs(
 @router.get("", response_model=JobListResponse)
 def list_jobs(
     search: Optional[str] = Query(default=None),
+    titles: Optional[str] = Query(default=None),
     work_mode: Optional[str] = Query(default=None),
     employment_type: Optional[str] = Query(default=None),
     experience_level: Optional[str] = Query(default=None),
@@ -81,7 +92,7 @@ def list_jobs(
     ats_type: Optional[str] = Query(default=None),
     min_match_score: Optional[str] = Query(default=None),
     posted_within_days: Optional[str] = Query(default=None),
-    limit: int = Query(default=100, ge=1, le=500),
+    limit: int = Query(default=500, ge=1, le=2500),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> JobListResponse:
@@ -124,7 +135,8 @@ def list_jobs(
             query = query.filter(JobPosting.experience_level.in_(levels))
 
     if q_loc := _valid(location):
-        if q_loc.lower() == "remote":
+        q_loc_fold = fold_accents(q_loc)
+        if q_loc_fold == "remote":
             query = query.filter(
                 or_(
                     JobPosting.work_mode == "remote",
@@ -132,7 +144,28 @@ def list_jobs(
                 )
             )
         else:
-            query = query.filter(JobPosting.location.ilike(f"%{q_loc}%"))
+            loc_clauses = [JobPosting.location.ilike(f"%{q_loc}%")]
+            if q_loc_fold != q_loc.lower():
+                loc_clauses.append(JobPosting.location.ilike(f"%{q_loc_fold}%"))
+            if "montreal" in q_loc_fold:
+                for variant in (
+                    "Montréal",
+                    "Montreal",
+                    *sorted(METRO_CLUSTERS.get("montreal", set())),
+                    "Remote (Canada)",
+                    "Remote - Canada",
+                    "Remote in Canada",
+                    "Quebec, Canada",
+                    "Québec, Canada",
+                ):
+                    loc_clauses.append(JobPosting.location.ilike(f"%{variant}%"))
+            elif "quebec" in q_loc_fold or q_loc_fold == "qc":
+                for variant in ("Québec", "Quebec", ", QC", "(QC)"):
+                    loc_clauses.append(JobPosting.location.ilike(f"%{variant}%"))
+            elif "canada" in q_loc_fold:
+                for variant in ("Canada", "Montréal", "Montreal", "Toronto", "Vancouver", "Ottawa", "Québec", ", QC", ", ON", ", BC"):
+                    loc_clauses.append(JobPosting.location.ilike(f"%{variant}%"))
+            query = query.filter(or_(*loc_clauses))
 
     if q_field := _valid(field_category):
         query = query.filter(JobPosting.field_category.ilike(f"%{q_field}%"))
@@ -176,17 +209,68 @@ def list_jobs(
         cutoff = utcnow() - timedelta(days=parsed_days)
         query = query.filter(func.coalesce(JobPosting.posted_at, JobPosting.fetched_at) >= cutoff)
 
-    total = query.count()
-    jobs = (
-        query.order_by(
-            JobPosting.match_score.desc().nullslast(),
-            JobPosting.posted_at.desc().nullslast(),
-            JobPosting.id.desc(),
-        )
-        .offset(offset)
-        .limit(limit)
-        .all()
+    ordered_query = query.order_by(
+        JobPosting.match_score.desc().nullslast(),
+        JobPosting.posted_at.desc().nullslast(),
+        JobPosting.id.desc(),
     )
+
+    if q_titles := _valid(titles):
+        raw_title_list = [t.strip() for t in q_titles.split(",") if t.strip()]
+        expanded = _expand_bilingual_titles(raw_title_list)
+        if expanded:
+            raw_folded = [fold_accents(rt) for rt in raw_title_list]
+            fulltext_phrases = list(raw_folded)
+            if any("analytic" in rf or "data analyst" in rf for rf in raw_folded):
+                fulltext_phrases.extend(
+                    [
+                        "analytics",
+                        "analytique",
+                        "data analysis",
+                        "analyse de donnees",
+                        "analyste de donnees",
+                        "business intelligence",
+                        "intelligence d'affaires",
+                        "power bi",
+                        "tableau",
+                    ]
+                )
+
+            all_rows = ordered_query.all()
+            matched_rows: list[JobPosting] = []
+            for row in all_rows:
+                t_low = fold_accents(row.title or "")
+                f_low = fold_accents(row.field_category or "")
+                hay = f"{t_low} {f_low}"
+                hit = False
+                for eq in expanded:
+                    if eq in t_low:
+                        hit = True
+                        break
+                    toks = [
+                        tok
+                        for tok in re.findall(r"[a-z0-9+#.]+", eq)
+                        if len(tok) > 1 and tok not in TITLE_TOKEN_STOPWORDS
+                    ]
+                    if toks and all(tok in hay for tok in toks):
+                        hit = True
+                        break
+                if not hit:
+                    reqs_low = fold_accents(" ".join(str(r) for r in (row.requirements_json or [])))
+                    d_low = fold_accents(row.description_text or "")
+                    full_hay = f"{hay} {reqs_low} {d_low}"
+                    for phrase in fulltext_phrases:
+                        if len(phrase) >= 5 and phrase in full_hay:
+                            hit = True
+                            break
+                if hit:
+                    matched_rows.append(row)
+            total = len(matched_rows)
+            sliced = matched_rows[offset : offset + limit]
+            return JobListResponse(total=total, jobs=[serialize_job(j) for j in sliced])
+
+    total = query.count()
+    jobs = ordered_query.offset(offset).limit(limit).all()
     return JobListResponse(total=total, jobs=[serialize_job(j) for j in jobs])
 
 
@@ -362,6 +446,112 @@ async def clip_job(payload: JobClipRequest, db: Session = Depends(get_db)) -> Jo
     db.commit()
     db.refresh(record)
     return serialize_job(record)
+
+
+@router.post("/clip-batch", response_model=JobBatchClipResponse)
+def clip_batch_jobs(payload: JobBatchClipRequest, db: Session = Depends(get_db)) -> JobBatchClipResponse:
+    """Bulk-import job cards clipped by the user from a visible LinkedIn, Indeed, Jobillico, or Job Bank search page."""
+    profile = get_or_create_singleton_profile(db)
+    now = utcnow()
+    new_count = 0
+    updated_count = 0
+    saved: list[JobPosting] = []
+    seen_urls: set[str] = set()
+
+    for item in (payload.jobs or [])[:250]:
+        url = (item.url or item.apply_url or "").strip()
+        title = (item.title or "").strip()
+        if not title or not url:
+            continue
+        canon_url = url.rstrip("/").lower()
+        if canon_url in seen_urls:
+            continue
+        seen_urls.add(canon_url)
+
+        apply_url = (item.apply_url or url).strip()
+        company = (item.company or "Unknown Company").strip() or "Unknown Company"
+        location = (item.location or "Montréal, QC, Canada").strip() or "Montréal, QC, Canada"
+        source = (item.source or "browser_clip").strip() or "browser_clip"
+        desc_html = item.description_html or ""
+        desc_text = (item.description_text or "").strip() or html_to_clean_text(desc_html) or f"{title} at {company} ({location})"
+        ats_type = (item.ats_type or "").strip() or detect_ats_type(apply_url or url, source)
+        work_mode = normalize_work_mode(item.work_mode, location, title)
+        employment_type = normalize_employment_type(item.employment_type, title)
+        experience_level = normalize_experience_level(title, item.experience_level or "", desc_text)
+        field_category = (item.field_category or "").strip() or infer_field_category(title, "", desc_text)
+
+        default_curr = item.salary_currency or ("CAD" if any(k in fold_accents(location) for k in ("canada", "montreal", "quebec", "qc", "ontario", "bc", "alberta")) else "USD")
+        sal_min, sal_max, sal_curr = item.salary_min, item.salary_max, default_curr
+        if sal_min is None and sal_max is None:
+            sal_min, sal_max, sal_curr = parse_salary_range(item.salary_text, desc_text, default_currency=default_curr)
+
+        requirements = extract_requirements(desc_text)
+        match_score = compute_match_score(
+            {
+                "title": title,
+                "description_text": desc_text,
+                "work_mode": work_mode,
+                "location": location,
+                "field_category": field_category,
+                "requirements_json": requirements,
+                "salary_min": sal_min,
+                "salary_max": sal_max,
+            },
+            profile=profile,
+        )
+
+        existing = db.query(JobPosting).filter(JobPosting.url == url).first()
+        if existing is not None:
+            existing.title = title
+            existing.company = company
+            existing.location = location
+            existing.work_mode = work_mode
+            existing.fetched_at = now
+            existing.match_score = match_score
+            if sal_min is not None:
+                existing.salary_min = sal_min
+            if sal_max is not None:
+                existing.salary_max = sal_max
+            updated_count += 1
+            saved.append(existing)
+        else:
+            rec = JobPosting(
+                external_id=item.external_id or url,
+                source=source,
+                title=title,
+                company=company,
+                location=location,
+                work_mode=work_mode,
+                employment_type=employment_type,
+                experience_level=experience_level,
+                field_category=field_category,
+                salary_min=sal_min,
+                salary_max=sal_max,
+                salary_currency=sal_curr,
+                description_text=desc_text,
+                description_html=desc_html,
+                requirements_json=requirements,
+                url=url,
+                apply_url=apply_url,
+                ats_type=ats_type,
+                posted_at=now,
+                fetched_at=now,
+                match_score=match_score,
+            )
+            db.add(rec)
+            new_count += 1
+            saved.append(rec)
+
+    db.commit()
+    for r in saved:
+        db.refresh(r)
+
+    return JobBatchClipResponse(
+        imported_count=len(saved),
+        new_count=new_count,
+        updated_count=updated_count,
+        jobs=[serialize_job(r) for r in saved],
+    )
 
 
 @router.get("/{job_id}", response_model=JobOut)

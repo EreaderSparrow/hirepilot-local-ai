@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -14,6 +14,7 @@ import {
   ExternalLink,
   Filter,
   Globe,
+  KeyRound,
   Layers,
   Loader2,
   MapPin,
@@ -33,16 +34,23 @@ import {
 import { api } from '../api/client';
 import { ClipJobModal } from '../components/ClipJobModal';
 import { ScoreGauge } from '../components/ScoreGauge';
+import {
+  formatStructuredLocationLabel,
+  StructuredLocationPicker,
+} from '../components/StructuredLocationPicker';
 import { TagInput } from '../components/TagInput';
 import { useToast } from '../components/Toast';
 import type {
   AutopilotConfig,
   AutopilotRunResponse,
   BatchAutoApplyResponse,
+  ExternalKeysConfig,
   JobDiscoverRequest,
   JobDiscoverResponse,
   JobFilterParams,
   JobPosting,
+  PortalSessionStatus,
+  StructuredLocationFilter,
   UserProfile,
 } from '../types/api';
 
@@ -84,23 +92,127 @@ const POSTED_WITHIN_OPTIONS: Array<{ label: string; value: number | null }> = [
   { label: 'Any', value: null },
 ];
 
-const DATA_SOURCES = [
-  { id: 'remotive', label: 'Remotive' },
-  { id: 'arbeitnow', label: 'Arbeitnow' },
-  { id: 'themuse', label: 'The Muse' },
-  { id: 'greenhouse', label: 'Greenhouse Boards' },
-  { id: 'lever', label: 'Lever Boards' },
-  { id: 'ashby', label: 'Ashby Boards' },
+const CANADA_QUEBEC_SOURCES = [
+  { id: 'jobbank', label: 'Job Bank Canada / Emploi-Québec / Jobillico' },
+  { id: 'workday', label: 'Workday Québec & Canada (Desjardins, CAE, TD, CDPQ...)' },
+  { id: 'smartrecruiters', label: 'SmartRecruiters Canada (Ubisoft MTL, SGS, AbbVie...)' },
+  { id: 'workable', label: 'Workable Montréal / Canada (Tecsys...)' },
+  { id: 'jobicy', label: 'Jobicy Canada Remote' },
 ];
 
-const DEFAULT_GREENHOUSE_SLUGS = ['anthropic', 'stripe', 'cloudflare', 'figma', 'vercel', 'databricks'];
-const DEFAULT_LEVER_SLUGS = ['mistral', 'plaid', 'netflix'];
-const DEFAULT_ASHBY_SLUGS = ['linear', 'notion', 'perplexity', 'ramp'];
+const PORTAL_AND_API_SOURCES = [
+  {
+    id: 'linkedin',
+    label: 'LinkedIn Jobs',
+    portalId: 'linkedin',
+    loginUrl: 'https://www.linkedin.com/login',
+    autoBrowserReady: false,
+  },
+  {
+    id: 'indeed',
+    label: 'Indeed Canada (ca.indeed.com)',
+    portalId: 'indeed',
+    loginUrl: 'https://ca.indeed.com/account/login',
+    autoBrowserReady: false,
+  },
+  {
+    id: 'jsearch',
+    label: 'Google-for-Jobs & Jobillico',
+    portalId: 'jsearch',
+    loginUrl: 'https://accounts.google.com/ServiceLogin',
+    autoBrowserReady: true,
+  },
+  {
+    id: 'adzuna',
+    label: 'Adzuna Canada (adzuna.ca)',
+    portalId: 'adzuna',
+    loginUrl: 'https://www.adzuna.ca/search?w=Montr%C3%A9al&from=hirepilot_login',
+    autoBrowserReady: true,
+  },
+];
+
+function getPortalDisplayName(portalId: string): string {
+  if (portalId === 'linkedin') return 'LinkedIn';
+  if (portalId === 'indeed') return 'Indeed Canada';
+  if (portalId === 'jsearch') return 'Google-for-Jobs & Jobillico';
+  if (portalId === 'adzuna') return 'Adzuna Canada';
+  return portalId;
+}
+
+const GLOBAL_ATS_SOURCES = [
+  { id: 'greenhouse', label: 'Greenhouse (50+ CA/MTL & Tech)' },
+  { id: 'ashby', label: 'Ashby (Cohere, Hopper, Wealthsimple...)' },
+  { id: 'lever', label: 'Lever (Cirque du Soleil, Kabam...)' },
+  { id: 'themuse', label: 'The Muse (Montréal & Remote)' },
+  { id: 'himalayas', label: 'Himalayas Remote' },
+  { id: 'remotive', label: 'Remotive' },
+  { id: 'arbeitnow', label: 'Arbeitnow' },
+];
+
+const DATA_SOURCES = [
+  ...CANADA_QUEBEC_SOURCES,
+  ...PORTAL_AND_API_SOURCES,
+  ...GLOBAL_ATS_SOURCES,
+];
+
+const DEFAULT_ENABLED_SOURCES = [
+  'jobbank',
+  'workday',
+  'smartrecruiters',
+  'workable',
+  'jobicy',
+  'jsearch',
+  'adzuna',
+  'greenhouse',
+  'ashby',
+  'lever',
+  'themuse',
+  'himalayas',
+  'remotive',
+];
+
+const DEFAULT_GREENHOUSE_SLUGS = [
+  'appdirect',
+  'lawzero',
+  'alayacare',
+  'vooban',
+  'workleap',
+  'sharegate',
+  'poka',
+  'shakepay',
+  'coveo',
+  'dialogue',
+  'lightspeedhq',
+  'lyft',
+  'epicgames',
+  'airbnb',
+  'stripe',
+  'cloudflare',
+  'databricks',
+  'anthropic',
+];
+const DEFAULT_LEVER_SLUGS = ['cirquedusoleil', 'kabam', 'dulcedo', 'gomaterials', 'cologix', 'mistral', 'plaid'];
+const DEFAULT_ASHBY_SLUGS = ['cohere', 'hopper', 'wealthsimple', '1password', 'mayahtt', 'tetrix', 'vasco', 'h55', 'linear', 'notion'];
+const DEFAULT_SMARTRECRUITERS_SLUGS = ['Ubisoft2', 'SGS', 'AbbVie', 'Eurofins', 'Lemay', 'Astucemedia'];
+
+const DEFAULT_MONTREAL_LOCATION: StructuredLocationFilter = {
+  street_address: '',
+  city: 'Montréal',
+  province_state: 'Québec',
+  province_code: 'QC',
+  country: 'Canada',
+  country_code: 'CA',
+  postal_code: '',
+  radius_km: 25,
+};
 
 function formatSalary(job: JobPosting): string | null {
-  const cur = job.salary_currency || 'USD';
-  const sym = cur === 'EUR' ? '€' : cur === 'GBP' ? '£' : '$';
+  const cur = (job.salary_currency || 'USD').toUpperCase();
+  const sym = cur === 'EUR' ? '€' : cur === 'GBP' ? '£' : cur === 'CAD' ? 'CA$' : '$';
   if (job.salary_min && job.salary_max) {
+    if (job.salary_min === job.salary_max) {
+      return `${sym}${Math.round(job.salary_min / 1000)}k`;
+    }
     return `${sym}${Math.round(job.salary_min / 1000)}k – ${sym}${Math.round(job.salary_max / 1000)}k`;
   }
   if (job.salary_min) return `${sym}${Math.round(job.salary_min / 1000)}k+`;
@@ -132,7 +244,10 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
   // Discovery & multi-filter state
   const [titles, setTitles] = useState<string[]>([]);
   const [fields, setFields] = useState<string[]>([]);
-  const [locations, setLocations] = useState<string[]>([]);
+  const [draftLocation, setDraftLocation] = useState<StructuredLocationFilter>(DEFAULT_MONTREAL_LOCATION);
+  const [pinnedLocations, setPinnedLocations] = useState<StructuredLocationFilter[]>([]);
+  const [includeCountryRemote, setIncludeCountryRemote] = useState<boolean>(true);
+  const [targetVolume, setTargetVolume] = useState<number>(1200);
   const [keywords, setKeywords] = useState<string[]>([]);
   const [workModes, setWorkModes] = useState<string[]>([]);
   const [employmentTypes, setEmploymentTypes] = useState<string[]>([]);
@@ -140,14 +255,30 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
   const [minSalary, setMinSalary] = useState<string>('');
   const [minMatchScore, setMinMatchScore] = useState<string>('');
   const [postedWithinDays, setPostedWithinDays] = useState<number | null>(null);
-  const [sources, setSources] = useState<string[]>(['remotive', 'arbeitnow', 'themuse', 'greenhouse', 'lever', 'ashby']);
+  const [sources, setSources] = useState<string[]>(DEFAULT_ENABLED_SOURCES);
   const [greenhouseSlugs, setGreenhouseSlugs] = useState<string[]>(DEFAULT_GREENHOUSE_SLUGS);
   const [leverSlugs, setLeverSlugs] = useState<string[]>(DEFAULT_LEVER_SLUGS);
   const [ashbySlugs, setAshbySlugs] = useState<string[]>(DEFAULT_ASHBY_SLUGS);
+  const [smartrecruitersSlugs, setSmartrecruitersSlugs] = useState<string[]>(DEFAULT_SMARTRECRUITERS_SLUGS);
   const [showBoardsEditor, setShowBoardsEditor] = useState(false);
+  const [showApiKeysEditor, setShowApiKeysEditor] = useState(false);
+  const [keysConfig, setKeysConfig] = useState<ExternalKeysConfig | null>(null);
+  const [jsearchKeyInput, setJsearchKeyInput] = useState('');
+  const [adzunaIdInput, setAdzunaIdInput] = useState('');
+  const [adzunaKeyInput, setAdzunaKeyInput] = useState('');
+  const [savingApiKeys, setSavingApiKeys] = useState(false);
+  const [portalSessionStatus, setPortalSessionStatus] = useState<PortalSessionStatus | null>(null);
+  const [openingPortalLogin, setOpeningPortalLogin] = useState<string | null>(null);
+  const [syncingPortalId, setSyncingPortalId] = useState<string | null>(null);
+  const [disconnectingPortalId, setDisconnectingPortalId] = useState<string | null>(null);
+  const [watchingPortals, setWatchingPortals] = useState<string[]>([]);
+  const [loginPromptPortalIds, setLoginPromptPortalIds] = useState<string[]>([]);
+  const prevAuthedPortalsRef = useRef<Set<string> | null>(null);
+  const syncSinglePortalRef = useRef<((portalId: string) => Promise<void>) | null>(null);
   const [showFiltersMobile, setShowFiltersMobile] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [sourceFilter, setSourceFilter] = useState('');
+  const [visibleLimit, setVisibleLimit] = useState<number>(80);
 
   // Results & UI state
   const [jobs, setJobs] = useState<JobPosting[]>([]);
@@ -188,23 +319,170 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
     }
   }, [autopilotConfig]);
 
+  const applyPortalStatusUpdate = useCallback(
+    (st: PortalSessionStatus, isInitialLoad = false) => {
+      setPortalSessionStatus(st);
+      const authedList = st.authenticated_portals || [];
+      const currentSet = new Set(authedList);
+      const managedIds = new Set(['linkedin', 'indeed', 'jsearch', 'adzuna']);
+
+      // Auto-enable any connected portal source in the filter list
+      const newlyCheckable = authedList.filter((pid) => managedIds.has(pid));
+      if (newlyCheckable.length > 0) {
+        setSources((prev) => {
+          const next = [...prev];
+          let changed = false;
+          for (const pid of newlyCheckable) {
+            if (!next.includes(pid)) {
+              next.push(pid);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+
+      if (isInitialLoad || prevAuthedPortalsRef.current === null) {
+        prevAuthedPortalsRef.current = currentSet;
+        return;
+      }
+
+      const prevSet = prevAuthedPortalsRef.current;
+      const newlyConnected: string[] = [];
+      for (const pid of currentSet) {
+        if (!prevSet.has(pid) && managedIds.has(pid)) {
+          newlyConnected.push(pid);
+        }
+      }
+      prevAuthedPortalsRef.current = currentSet;
+
+      if (newlyConnected.length > 0) {
+        void api
+          .getLocationsConfig()
+          .then((cfg) => setKeysConfig(cfg))
+          .catch(() => null);
+
+        for (const pid of newlyConnected) {
+          const label = getPortalDisplayName(pid);
+          toast.success(
+            `${label} Connected — Auto-Syncing Jobs…`,
+            `Login detected! Automatically pulling matching ${label} listings for you now.`
+          );
+          setWatchingPortals((w) => w.filter((x) => x !== pid));
+          setLoginPromptPortalIds((p) => p.filter((x) => x !== pid));
+        }
+
+        // Automatically trigger background job sync for the newly signed-in portal
+        const firstNew = newlyConnected[0];
+        if (firstNew) {
+          window.setTimeout(() => {
+            void syncSinglePortalRef.current?.(firstNew);
+          }, 250);
+        }
+      }
+    },
+    [toast]
+  );
+
+  useEffect(() => {
+    void api
+      .getLocationsConfig()
+      .then((cfg) => setKeysConfig(cfg))
+      .catch(() => null);
+    void api
+      .getPortalSessionStatus()
+      .then((st) => applyPortalStatusUpdate(st, true))
+      .catch(() => null);
+  }, [applyPortalStatusUpdate]);
+
+  const shouldPollPortalAuth = useMemo(() => {
+    if (watchingPortals.length > 0) return true;
+    if (portalSessionStatus?.session_open) return true;
+    const authMap = portalSessionStatus?.portal_auth || {};
+    return Object.values(authMap).some((info) => info?.state === 'signing_in');
+  }, [portalSessionStatus, watchingPortals]);
+
+  useEffect(() => {
+    if (!shouldPollPortalAuth) return;
+    const timer = window.setInterval(() => {
+      void api
+        .getPortalSessionStatus()
+        .then((st) => {
+          applyPortalStatusUpdate(st, false);
+          if (!st.session_open) {
+            setWatchingPortals([]);
+          }
+        })
+        .catch(() => null);
+    }, 2200);
+    return () => window.clearInterval(timer);
+  }, [shouldPollPortalAuth, applyPortalStatusUpdate]);
+
   // Sync defaults from profile once loaded
   useEffect(() => {
     if (profile && !syncedProfileOnce) {
       if (profile.target_titles?.length) setTitles(profile.target_titles);
       if (profile.target_fields?.length) setFields(profile.target_fields);
-      if (profile.target_locations?.length) setLocations(profile.target_locations);
+      if (profile.target_locations?.length) {
+        const first = profile.target_locations[0];
+        if (first && first.toLowerCase() !== 'remote') {
+          const parts = first.split(',').map((s) => s.trim()).filter(Boolean);
+          if (parts.length >= 1) {
+            const low = first.toLowerCase();
+            const isCA =
+              low.includes('canada') ||
+              low.includes('montreal') ||
+              low.includes('montréal') ||
+              low.includes('quebec') ||
+              low.includes('québec') ||
+              low.includes('qc') ||
+              low.includes('toronto') ||
+              low.includes('vancouver');
+            setDraftLocation({
+              street_address: '',
+              city: parts[0],
+              province_state: isCA && (low.includes('qc') || low.includes('quebec') || low.includes('québec') || low.includes('montr')) ? 'Québec' : (parts[1] || ''),
+              province_code: isCA && (low.includes('qc') || low.includes('quebec') || low.includes('québec') || low.includes('montr')) ? 'QC' : (parts[1]?.length === 2 ? parts[1].toUpperCase() : ''),
+              country: isCA ? 'Canada' : (parts[2] || ''),
+              country_code: isCA ? 'CA' : '',
+              postal_code: '',
+              radius_km: 25,
+            });
+          }
+        }
+      }
       if (profile.work_modes?.length) setWorkModes(profile.work_modes);
       if (profile.min_salary) setMinSalary(String(profile.min_salary));
       setSyncedProfileOnce(true);
     }
   }, [profile, syncedProfileOnce]);
 
+  const effectiveStructuredLocations = useMemo((): StructuredLocationFilter[] => {
+    const list: StructuredLocationFilter[] = [...pinnedLocations];
+    const draftLbl = formatStructuredLocationLabel(draftLocation);
+    if (
+      draftLbl &&
+      !list.some((p) => formatStructuredLocationLabel(p).toLowerCase() === draftLbl.toLowerCase())
+    ) {
+      list.unshift({ ...draftLocation, label: draftLbl });
+    }
+    return list;
+  }, [draftLocation, pinnedLocations]);
+
+  const effectiveLocationStrings = useMemo((): string[] => {
+    return effectiveStructuredLocations
+      .map((loc) => loc.label || formatStructuredLocationLabel(loc))
+      .filter(Boolean);
+  }, [effectiveStructuredLocations]);
+
   const buildDiscoverPayload = useCallback((): JobDiscoverRequest => {
     return {
       titles,
       fields,
-      locations,
+      locations: effectiveLocationStrings,
+      structured_locations: effectiveStructuredLocations,
+      include_country_remote: includeCountryRemote,
+      target_volume: targetVolume,
       work_modes: workModes,
       employment_types: employmentTypes,
       experience_levels: experienceLevels,
@@ -216,12 +494,16 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
         greenhouse: greenhouseSlugs,
         lever: leverSlugs,
         ashby: ashbySlugs,
+        smartrecruiters: smartrecruitersSlugs,
       },
     };
   }, [
     titles,
     fields,
-    locations,
+    effectiveLocationStrings,
+    effectiveStructuredLocations,
+    includeCountryRemote,
+    targetVolume,
     workModes,
     employmentTypes,
     experienceLevels,
@@ -233,20 +515,22 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
     greenhouseSlugs,
     leverSlugs,
     ashbySlugs,
+    smartrecruitersSlugs,
   ]);
 
   const fetchStoredJobs = useCallback(async () => {
     setLoadingJobs(true);
     try {
       const params: JobFilterParams = {
-        limit: 100,
+        limit: 1500,
         offset: 0,
       };
       if (searchQuery.trim()) params.search = searchQuery.trim();
+      if (titles.length > 0) params.titles = titles.join(',');
       if (workModes.length === 1) params.work_mode = workModes[0];
       if (employmentTypes.length === 1) params.employment_type = employmentTypes[0];
       if (experienceLevels.length === 1) params.experience_level = experienceLevels[0];
-      if (locations.length === 1) params.location = locations[0];
+      if (effectiveLocationStrings.length === 1) params.location = effectiveLocationStrings[0];
       if (fields.length === 1) params.field_category = fields[0];
       if (minSalary && !Number.isNaN(Number(minSalary))) params.min_salary = Number(minSalary);
       if (minMatchScore && !Number.isNaN(Number(minMatchScore))) {
@@ -258,6 +542,7 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
       const data = await api.listJobs(params);
       setJobs(data.jobs || []);
       setTotalJobs(data.total ?? data.jobs?.length ?? 0);
+      setVisibleLimit(80);
     } catch (err) {
       toast.error('Failed to load jobs', err instanceof Error ? err.message : 'Backend unreachable');
     } finally {
@@ -265,10 +550,11 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
     }
   }, [
     searchQuery,
+    titles,
     workModes,
     employmentTypes,
     experienceLevels,
-    locations,
+    effectiveLocationStrings,
     fields,
     minSalary,
     minMatchScore,
@@ -306,7 +592,7 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
 
   const handleDiscoverOnline = async () => {
     if (sources.length === 0) {
-      toast.warning('Select at least one job source', 'Enable Remotive, Arbeitnow, The Muse, or an ATS board.');
+      toast.warning('Select at least one job source', 'Enable Job Bank Canada, LinkedIn, Indeed, Workday, or an ATS board.');
       return;
     }
     setDiscovering(true);
@@ -315,8 +601,22 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
       setLastDiscoverStats(result);
       setJobs(result.jobs || []);
       setTotalJobs(result.total_matching ?? result.jobs?.length ?? 0);
+      setVisibleLimit(80);
       setSelectedIds(new Set());
       onJobsChanged();
+
+      // Detect if any enabled portal requires a 1-time user login and prompt automatically
+      const needsLogin = Object.entries(result.source_notes || {})
+        .filter(
+          ([src, note]) =>
+            ['linkedin', 'indeed', 'jsearch', 'adzuna'].includes(src) &&
+            /not signed in yet|requires account sign-in/i.test(note)
+        )
+        .map(([src]) => src);
+      if (needsLogin.length > 0) {
+        setLoginPromptPortalIds(needsLogin);
+      }
+
       toast.success(
         `Discovered ${result.total_matching} matching jobs`,
         `Fetched ${result.fetched_count} live postings (${result.new_count} new saved to local DB).`
@@ -325,6 +625,113 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
       toast.error('Online discovery failed', err instanceof Error ? err.message : 'Request failed');
     } finally {
       setDiscovering(false);
+    }
+  };
+
+  const handleOpenPortalSignIn = async (portalId: string, loginUrl: string) => {
+    const label = getPortalDisplayName(portalId);
+    setOpeningPortalLogin(portalId);
+    setWatchingPortals((prev) => (prev.includes(portalId) ? prev : [...prev, portalId]));
+    try {
+      const res = await api.openPortalSession({ portal_id: portalId, url: loginUrl });
+      const refreshed = await api.getPortalSessionStatus().catch(() => null);
+      if (refreshed) applyPortalStatusUpdate(refreshed, false);
+      if (!sources.includes(portalId)) {
+        setSources((prev) => [...prev, portalId]);
+      }
+      toast.success(
+        `Opened ${label} in Google Chrome`,
+        res.message || `Sign in once — HirePilot automatically detects login and syncs ${label} jobs for you!`
+      );
+    } catch (err) {
+      toast.error('Could not open portal sign-in', err instanceof Error ? err.message : 'Error');
+    } finally {
+      setOpeningPortalLogin(null);
+    }
+  };
+
+  const handleSyncSinglePortal = async (portalId: string) => {
+    const label = getPortalDisplayName(portalId);
+    setSyncingPortalId(portalId);
+    if (!sources.includes(portalId)) {
+      setSources((prev) => [...prev, portalId]);
+    }
+    try {
+      const payload = {
+        ...buildDiscoverPayload(),
+        sources: [portalId],
+      };
+      const result = await api.discoverJobs(payload);
+      setLastDiscoverStats(result);
+      setJobs(result.jobs || []);
+      setTotalJobs(result.total_matching ?? result.jobs?.length ?? 0);
+      setVisibleLimit(80);
+      onJobsChanged();
+      const portalNote = result.source_notes?.[portalId];
+      if (portalNote && /not signed in yet|requires account sign-in/i.test(portalNote)) {
+        setLoginPromptPortalIds((prev) => (prev.includes(portalId) ? prev : [...prev, portalId]));
+      }
+      if (result.fetched_count > 0) {
+        toast.success(
+          `Pulled ${result.fetched_count} ${label} listings`,
+          portalNote || `${result.new_count} new postings saved (${result.total_matching} total matching jobs).`
+        );
+      } else {
+        toast.warning(
+          `No new ${label} listings pulled`,
+          portalNote || `Check the visible Google Chrome window or broaden your title/location filters.`
+        );
+      }
+    } catch (err) {
+      toast.error(`${label} sync failed`, err instanceof Error ? err.message : 'Request failed');
+    } finally {
+      setSyncingPortalId(null);
+    }
+  };
+  syncSinglePortalRef.current = handleSyncSinglePortal;
+
+  const handleDisconnectPortal = async (portalId: string) => {
+    const label = getPortalDisplayName(portalId);
+    setDisconnectingPortalId(portalId);
+    try {
+      const st = await api.disconnectPortalSession(portalId);
+      setPortalSessionStatus(st);
+      if (prevAuthedPortalsRef.current) {
+        prevAuthedPortalsRef.current.delete(portalId);
+      }
+      setWatchingPortals((w) => w.filter((x) => x !== portalId));
+      toast.info(`${label} disconnected`, 'Cleared saved portal session so you can sign in with a different account.');
+    } catch (err) {
+      toast.error(`Could not disconnect ${label}`, err instanceof Error ? err.message : 'Error');
+    } finally {
+      setDisconnectingPortalId(null);
+    }
+  };
+
+  const handleSaveAggregatorApiKeys = async () => {
+    setSavingApiKeys(true);
+    try {
+      const payload: Record<string, string> = {};
+      if (jsearchKeyInput.trim()) payload.jsearch_api_key = jsearchKeyInput.trim();
+      if (adzunaIdInput.trim()) payload.adzuna_app_id = adzunaIdInput.trim();
+      if (adzunaKeyInput.trim()) payload.adzuna_app_key = adzunaKeyInput.trim();
+      const updated = await api.updateLocationsConfig(payload);
+      setKeysConfig(updated);
+      setJsearchKeyInput('');
+      setAdzunaIdInput('');
+      setAdzunaKeyInput('');
+      setShowApiKeysEditor(false);
+      if (updated.has_jsearch_key && !sources.includes('jsearch')) {
+        setSources((prev) => [...prev, 'jsearch']);
+      }
+      if (updated.has_adzuna_keys && !sources.includes('adzuna')) {
+        setSources((prev) => [...prev, 'adzuna']);
+      }
+      toast.success('Aggregator API keys saved locally', 'Stored off-Git in your local data vault.');
+    } catch (err) {
+      toast.error('Failed to save API keys', err instanceof Error ? err.message : 'Error');
+    } finally {
+      setSavingApiKeys(false);
     }
   };
 
@@ -377,7 +784,10 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
   const handleResetFilters = () => {
     setTitles([]);
     setFields([]);
-    setLocations([]);
+    setDraftLocation(DEFAULT_MONTREAL_LOCATION);
+    setPinnedLocations([]);
+    setIncludeCountryRemote(true);
+    setTargetVolume(1200);
     setKeywords([]);
     setWorkModes([]);
     setEmploymentTypes([]);
@@ -387,8 +797,14 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
     setPostedWithinDays(null);
     setSearchQuery('');
     setSourceFilter('');
-    setSources(['remotive', 'arbeitnow', 'themuse', 'greenhouse', 'lever', 'ashby']);
+    setSources(DEFAULT_ENABLED_SOURCES);
+    setVisibleLimit(80);
   };
+
+  const visibleJobs = useMemo(
+    () => filteredJobs.slice(0, visibleLimit),
+    [filteredJobs, visibleLimit]
+  );
 
   const allMatchingSelected =
     filteredJobs.length > 0 && filteredJobs.every((j) => selectedIds.has(j.id));
@@ -621,6 +1037,98 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
             })}
           </div>
         )}
+
+        {loginPromptPortalIds.length > 0 && (
+          <div className="mt-3 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50/80 dark:bg-indigo-950/40 p-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-center gap-2 text-indigo-950 dark:text-indigo-100">
+              <KeyRound className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <span>
+                <strong>Sign In Once & Auto-Sync:</strong> Sign in to{' '}
+                {loginPromptPortalIds.map(getPortalDisplayName).join(' / ')} in Chrome — HirePilot will detect login and pull listings automatically.
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {loginPromptPortalIds.map((pid) => {
+                const def = PORTAL_AND_API_SOURCES.find((x) => x.portalId === pid);
+                if (!def) return null;
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    disabled={openingPortalLogin === pid}
+                    onClick={() => void handleOpenPortalSignIn(pid, def.loginUrl)}
+                    className="btn-primary text-xs py-1 px-2.5"
+                  >
+                    {openingPortalLogin === pid ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <ExternalLink className="h-3 w-3" />
+                    )}
+                    Sign In to {getPortalDisplayName(pid)}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => setLoginPromptPortalIds([])}
+                className="btn-ghost p-1"
+                title="Dismiss"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {lastDiscoverStats?.source_notes && Object.keys(lastDiscoverStats.source_notes).length > 0 && (
+          <div className="mt-2.5 space-y-1.5">
+            {Object.entries(lastDiscoverStats.source_notes).map(([src, note]) => {
+              const isSuccessNote = /^pulled\s+\d+/i.test(note.trim());
+              const portalDef = PORTAL_AND_API_SOURCES.find((p) => p.id === src);
+              const isPortal = Boolean(portalDef);
+              const isPortalAuthed = Boolean(portalSessionStatus?.portal_auth?.[src]?.authenticated);
+              return (
+                <div
+                  key={src}
+                  className={`rounded-lg border px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                    isSuccessNote
+                      ? 'border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
+                      : 'border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200'
+                  }`}
+                >
+                  <span>
+                    <strong className="uppercase">{src}:</strong> {note}
+                  </span>
+                  {isPortal && portalDef && !isSuccessNote && !isPortalAuthed && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenPortalSignIn(src, portalDef.loginUrl)}
+                      className="btn-secondary text-[11px] py-1 px-2"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      Sign In & Auto-Sync {getPortalDisplayName(src)}
+                    </button>
+                  )}
+                  {isPortal && !isSuccessNote && isPortalAuthed && (
+                    <button
+                      type="button"
+                      disabled={syncingPortalId === src || discovering}
+                      onClick={() => void handleSyncSinglePortal(src)}
+                      className="btn-secondary text-[11px] py-1 px-2"
+                    >
+                      {syncingPortalId === src ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3 w-3" />
+                      )}
+                      Retry {getPortalDisplayName(src)} Sync
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Live Full Autopilot / Batch Auto-Apply Results Summary */}
@@ -797,13 +1305,15 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
               compact
             />
 
-            <TagInput
-              label="Locations"
-              tags={locations}
-              onChange={setLocations}
-              placeholder="e.g. Remote, San Francisco, Europe"
-              suggestions={['Remote', 'United States', 'Europe', 'New York', 'San Francisco', 'London']}
-              compact
+            <StructuredLocationPicker
+              draftLocation={draftLocation}
+              onDraftChange={setDraftLocation}
+              pinnedLocations={pinnedLocations}
+              onPinnedChange={setPinnedLocations}
+              includeCountryRemote={includeCountryRemote}
+              onIncludeCountryRemoteChange={setIncludeCountryRemote}
+              keysConfig={keysConfig}
+              onKeysConfigUpdated={setKeysConfig}
             />
 
             {/* Work Mode */}
@@ -953,33 +1463,327 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
               compact
             />
 
-            {/* Data Sources */}
+            {/* Target Discovery Volume */}
             <div>
               <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
-                Live Data Sources
+                Target Listing Volume
               </label>
-              <div className="grid grid-cols-2 gap-1.5">
-                {DATA_SOURCES.map((s) => {
-                  const checked = sources.includes(s.id);
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  { label: '500+', value: 500 },
+                  { label: '1,200+ (QC/CA)', value: 1200 },
+                  { label: '2,000+ Max', value: 2000 },
+                ].map((opt) => {
+                  const active = targetVolume === opt.value;
                   return (
-                    <label
-                      key={s.id}
-                      className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer transition ${
-                        checked
-                          ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 font-medium'
-                          : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setTargetVolume(opt.value)}
+                      className={`rounded-lg py-1.5 px-2 text-xs font-medium border transition ${
+                        active
+                          ? 'bg-indigo-600 border-indigo-600 text-white shadow-sm'
+                          : 'bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-indigo-400'
                       }`}
                     >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleMulti(sources, setSources, s.id)}
-                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                      />
-                      <span className="truncate">{s.label}</span>
-                    </label>
+                      {opt.label}
+                    </button>
                   );
                 })}
+              </div>
+            </div>
+
+            {/* Grouped Data Sources: Canada/Quebec, LinkedIn/Indeed Account & APIs, Global ATS */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Live Data Sources ({sources.length} active)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowApiKeysEditor((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                >
+                  <KeyRound className="h-3 w-3" />
+                  API Keys
+                </button>
+              </div>
+
+              {showApiKeysEditor && (
+                <div className="rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/40 dark:bg-slate-950 p-3 space-y-2 text-xs">
+                  <div className="font-semibold text-slate-800 dark:text-slate-200">
+                    Optional Job Aggregator API Keys (Stored Locally Off-Git)
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-600 dark:text-slate-400 mb-0.5">
+                      JSearch RapidAPI Key (LinkedIn, Indeed CA, Jobillico, Glassdoor){' '}
+                      {keysConfig?.has_jsearch_key && (
+                        <span className="text-emerald-600 font-semibold">· Connected</span>
+                      )}
+                    </label>
+                    <input
+                      type="password"
+                      value={jsearchKeyInput}
+                      onChange={(e) => setJsearchKeyInput(e.target.value)}
+                      placeholder={keysConfig?.has_jsearch_key ? '•••••••• (saved)' : 'RapidAPI x-rapidapi-key'}
+                      className="input-field py-1 text-xs font-mono"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <div>
+                      <label className="block text-[11px] text-slate-600 dark:text-slate-400 mb-0.5">
+                        Adzuna Canada App ID
+                      </label>
+                      <input
+                        type="text"
+                        value={adzunaIdInput}
+                        onChange={(e) => setAdzunaIdInput(e.target.value)}
+                        placeholder={keysConfig?.has_adzuna_keys ? 'Saved' : 'App ID'}
+                        className="input-field py-1 text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-600 dark:text-slate-400 mb-0.5">
+                        Adzuna Canada App Key
+                      </label>
+                      <input
+                        type="password"
+                        value={adzunaKeyInput}
+                        onChange={(e) => setAdzunaKeyInput(e.target.value)}
+                        placeholder={keysConfig?.has_adzuna_keys ? '••••••••' : 'App Key'}
+                        className="input-field py-1 text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowApiKeysEditor(false)}
+                      className="btn-ghost text-xs py-1 px-2"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingApiKeys}
+                      onClick={() => void handleSaveAggregatorApiKeys()}
+                      className="btn-primary text-xs py-1 px-2.5"
+                    >
+                      {savingApiKeys ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Save Keys'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Group 1: Canada & Québec Priority */}
+              <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/30 dark:bg-emerald-950/15 p-2.5 space-y-1.5">
+                <div className="text-[11px] font-bold text-emerald-800 dark:text-emerald-300 flex items-center justify-between">
+                  <span>Canada & Québec Priority Feeds</span>
+                  <span className="text-[10px] font-normal opacity-80">1,000+ MTL/QC</span>
+                </div>
+                <div className="space-y-1">
+                  {CANADA_QUEBEC_SOURCES.map((s) => {
+                    const checked = sources.includes(s.id);
+                    return (
+                      <label
+                        key={s.id}
+                        className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer transition ${
+                          checked
+                            ? 'border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-medium'
+                            : 'border-transparent text-slate-600 dark:text-slate-400 hover:bg-white/60 dark:hover:bg-slate-900/40'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleMulti(sources, setSources, s.id)}
+                          className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                        />
+                        <span className="truncate">{s.label}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Group 2: LinkedIn, Indeed, Google-for-Jobs & Adzuna (Auto Browser Session & Sign-In) */}
+              <div className="rounded-xl border border-sky-200/80 dark:border-sky-900/60 bg-sky-50/30 dark:bg-sky-950/15 p-2.5 space-y-1.5">
+                <div className="text-[11px] font-bold text-sky-800 dark:text-sky-300 flex items-center justify-between">
+                  <span>Portals & Aggregators (Auto-Sync)</span>
+                  <span className="text-[10px] font-normal opacity-90">
+                    {(() => {
+                      const authedCount = ['linkedin', 'indeed', 'jsearch', 'adzuna'].filter(
+                        (pid) => portalSessionStatus?.portal_auth?.[pid]?.authenticated
+                      ).length;
+                      if (shouldPollPortalAuth) return 'Waiting for Sign-In…';
+                      if (authedCount > 0) return `${authedCount} Signed In · Auto ✓`;
+                      return 'Sign In & Auto-Sync';
+                    })()}
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {PORTAL_AND_API_SOURCES.map((s) => {
+                    const checked = sources.includes(s.id);
+                    const pId = s.portalId;
+                    const pAuth = portalSessionStatus?.portal_auth?.[pId];
+                    const isConnected = Boolean(pAuth?.authenticated);
+                    const isSigningIn =
+                      !isConnected &&
+                      Boolean(
+                        pAuth?.state === 'signing_in' ||
+                          (watchingPortals.includes(pId) && portalSessionStatus?.session_open)
+                      );
+                    return (
+                      <div
+                        key={s.id}
+                        className={`flex items-center justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                          isConnected || s.autoBrowserReady
+                            ? 'border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-medium'
+                            : checked
+                            ? 'border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-medium'
+                            : 'border-transparent text-slate-600 dark:text-slate-400 hover:bg-white/60 dark:hover:bg-slate-900/40'
+                        }`}
+                      >
+                        <label className="flex items-center gap-2 cursor-pointer min-w-0 flex-1">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleMulti(sources, setSources, s.id)}
+                            className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                          />
+                          <span className="truncate">{s.label}</span>
+                        </label>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {isConnected ? (
+                            <>
+                              <span
+                                className="inline-flex items-center gap-0.5 rounded-md border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/70 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                                title="Signed in & unlocked in HirePilot"
+                              >
+                                <CheckCircle2 className="h-2.5 w-2.5" />
+                                Unlocked
+                              </span>
+                              <button
+                                type="button"
+                                disabled={syncingPortalId === pId || discovering}
+                                onClick={() => void handleSyncSinglePortal(pId)}
+                                className="inline-flex items-center gap-1 rounded-md border border-indigo-300 dark:border-indigo-700 bg-indigo-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+                                title="Pull live job listings now"
+                              >
+                                {syncingPortalId === pId ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="h-2.5 w-2.5" />
+                                )}
+                                Sync
+                              </button>
+                              <button
+                                type="button"
+                                disabled={disconnectingPortalId === pId}
+                                onClick={() => void handleDisconnectPortal(pId)}
+                                className="inline-flex items-center rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-0.5 text-[10px] text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+                                title="Sign out / switch account"
+                              >
+                                {disconnectingPortalId === pId ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <X className="h-2.5 w-2.5" />
+                                )}
+                              </button>
+                            </>
+                          ) : isSigningIn ? (
+                            <button
+                              type="button"
+                              disabled={openingPortalLogin === pId}
+                              onClick={() => void handleOpenPortalSignIn(pId, s.loginUrl)}
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-100 shrink-0 animate-pulse"
+                              title="Waiting for login in Chrome — HirePilot will auto-sync as soon as you finish!"
+                            >
+                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              Signing in…
+                            </button>
+                          ) : s.autoBrowserReady ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={syncingPortalId === pId || discovering}
+                                onClick={() => void handleSyncSinglePortal(pId)}
+                                className="inline-flex items-center gap-1 rounded-md border border-emerald-300 dark:border-emerald-700 bg-emerald-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                                title="Automatically pull listings now via Chrome (no API key needed)"
+                              >
+                                {syncingPortalId === pId ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="h-2.5 w-2.5" />
+                                )}
+                                Auto-Sync
+                              </button>
+                              <button
+                                type="button"
+                                disabled={openingPortalLogin === pId}
+                                onClick={() => void handleOpenPortalSignIn(pId, s.loginUrl)}
+                                className="inline-flex items-center gap-1 rounded-md border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-100 shrink-0"
+                                title="Optional: Sign into your account in Chrome and HirePilot will auto-sync"
+                              >
+                                {openingPortalLogin === pId ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <ExternalLink className="h-2.5 w-2.5" />
+                                )}
+                                Sign In
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={openingPortalLogin === pId}
+                              onClick={() => void handleOpenPortalSignIn(pId, s.loginUrl)}
+                              className="inline-flex items-center gap-1 rounded-md border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-100 shrink-0"
+                              title="Open Chrome to sign in — HirePilot unlocks & syncs jobs automatically once you finish"
+                            >
+                              {openingPortalLogin === pId ? (
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              ) : (
+                                <ExternalLink className="h-2.5 w-2.5" />
+                              )}
+                              Sign In
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Group 3: Tech & Global ATS Boards */}
+              <div>
+                <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                  Tech & Global ATS Boards
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {GLOBAL_ATS_SOURCES.map((s) => {
+                    const checked = sources.includes(s.id);
+                    return (
+                      <label
+                        key={s.id}
+                        className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer transition ${
+                          checked
+                            ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 font-medium'
+                            : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleMulti(sources, setSources, s.id)}
+                          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <span className="truncate">{s.label}</span>
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
@@ -992,31 +1796,38 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
               >
                 <span className="flex items-center gap-1.5">
                   <Building2 className="h-3.5 w-3.5 text-indigo-500" />
-                  Custom Company ATS Slugs ({greenhouseSlugs.length + leverSlugs.length + ashbySlugs.length})
+                  Custom Company ATS Slugs ({greenhouseSlugs.length + leverSlugs.length + ashbySlugs.length + smartrecruitersSlugs.length})
                 </span>
                 {showBoardsEditor ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
               </button>
               {showBoardsEditor && (
                 <div className="mt-3 space-y-3">
                   <TagInput
-                    label="Greenhouse Slugs"
+                    label="Greenhouse Slugs (CA/MTL & Global)"
                     tags={greenhouseSlugs}
                     onChange={setGreenhouseSlugs}
-                    placeholder="e.g. stripe, scaleai, discord"
+                    placeholder="e.g. coveo, dialogue, appdirect, stripe"
+                    compact
+                  />
+                  <TagInput
+                    label="SmartRecruiters Slugs (CA/MTL)"
+                    tags={smartrecruitersSlugs}
+                    onChange={setSmartrecruitersSlugs}
+                    placeholder="e.g. Ubisoft2, SGS, AbbVie, Lemay"
                     compact
                   />
                   <TagInput
                     label="Lever Slugs"
                     tags={leverSlugs}
                     onChange={setLeverSlugs}
-                    placeholder="e.g. mistral, plaid"
+                    placeholder="e.g. cirquedusoleil, kabam, gomaterials"
                     compact
                   />
                   <TagInput
                     label="Ashby Slugs"
                     tags={ashbySlugs}
                     onChange={setAshbySlugs}
-                    placeholder="e.g. linear, notion, cursor"
+                    placeholder="e.g. cohere, hopper, wealthsimple, 1password"
                     compact
                   />
                 </div>
@@ -1062,9 +1873,10 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
                     {s.label}
                   </option>
                 ))}
-                <option value="linkedin">Clipped: LinkedIn</option>
-                <option value="indeed">Clipped: Indeed</option>
-                <option value="manual">Clipped: Manual</option>
+                <option value="jobillico">Jobillico</option>
+                <option value="linkedin_clip">Clipped: LinkedIn</option>
+                <option value="indeed_clip">Clipped: Indeed</option>
+                <option value="manual_clip">Clipped: Manual</option>
               </select>
               <button
                 type="button"
@@ -1208,7 +2020,7 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
             </div>
           ) : (
             <div className="space-y-2.5">
-              {filteredJobs.map((job) => {
+              {visibleJobs.map((job) => {
                 const isSelected = selectedIds.has(job.id);
                 const salaryText = formatSalary(job);
                 const isTailoring = tailoringJobId === job.id;
@@ -1337,6 +2149,31 @@ export const JobDiscoveryView: React.FC<JobDiscoveryViewProps> = ({
                   </div>
                 );
               })}
+
+              {filteredJobs.length > visibleLimit && (
+                <div className="card p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-600 dark:text-slate-300">
+                    Showing <strong>{visibleJobs.length}</strong> of{' '}
+                    <strong>{filteredJobs.length}</strong> matching listings
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleLimit((prev) => prev + 150)}
+                      className="btn-secondary text-xs py-1.5 px-3"
+                    >
+                      Show 150 More
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVisibleLimit(filteredJobs.length)}
+                      className="btn-ghost text-xs py-1.5 px-2.5"
+                    >
+                      Show All ({filteredJobs.length})
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </section>

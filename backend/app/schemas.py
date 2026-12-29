@@ -189,12 +189,31 @@ class CompanyBoardsConfig(BaseModel):
     greenhouse: list[str] = Field(default_factory=list)
     lever: list[str] = Field(default_factory=list)
     ashby: list[str] = Field(default_factory=list)
+    smartrecruiters: list[str] = Field(default_factory=list)
+    workable: list[str] = Field(default_factory=list)
+
+
+class StructuredLocationFilter(BaseModel):
+    street_address: str = ""
+    city: str = ""
+    province_state: str = ""
+    province_code: str = ""
+    country: str = ""
+    country_code: str = ""
+    postal_code: str = ""
+    radius_km: int = 25
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    label: str = ""
 
 
 class JobDiscoverRequest(BaseModel):
     titles: list[str] = Field(default_factory=list)
     fields: list[str] = Field(default_factory=list)
     locations: list[str] = Field(default_factory=list)
+    structured_locations: list[StructuredLocationFilter] = Field(default_factory=list)
+    include_country_remote: bool = True
+    target_volume: int = 1200
     work_modes: list[str] = Field(default_factory=list)
     employment_types: list[str] = Field(default_factory=list)
     experience_levels: list[str] = Field(default_factory=list)
@@ -268,6 +287,18 @@ class JobDiscoverResponse(BaseModel):
     new_count: int
     total_matching: int
     source_breakdown: dict[str, int]
+    source_notes: dict[str, str] = Field(default_factory=dict)
+    jobs: list[JobOut]
+
+
+class JobBatchClipRequest(BaseModel):
+    jobs: list["JobClipRequest"] = Field(default_factory=list)
+
+
+class JobBatchClipResponse(BaseModel):
+    imported_count: int
+    new_count: int
+    updated_count: int
     jobs: list[JobOut]
 
 
@@ -292,7 +323,7 @@ class JobClipRequest(BaseModel):
     field_category: Optional[str] = None
     salary_min: Optional[int] = None
     salary_max: Optional[int] = None
-    salary_currency: Optional[str] = "USD"
+    salary_currency: Optional[str] = None
     salary_text: Optional[str] = None
     external_id: Optional[str] = None
 

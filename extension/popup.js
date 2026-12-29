@@ -43,6 +43,7 @@ const dom = {
   feedbackText: document.getElementById("feedback-text"),
   activeTabHost: document.getElementById("active-tab-host"),
   activeTabTitle: document.getElementById("active-tab-title"),
+  btnClipSearchPage: document.getElementById("btn-clip-search-page"),
   btnClipOnly: document.getElementById("btn-clip-only"),
   btnClipTailor: document.getElementById("btn-clip-tailor"),
   appsCountBadge: document.getElementById("apps-count-badge"),
@@ -112,6 +113,9 @@ function hideCaptchaBanner() {
 
 function setBusy(busy) {
   state.busy = busy;
+  if (dom.btnClipSearchPage) {
+    dom.btnClipSearchPage.disabled = busy || !state.backendOnline || !state.activeTab;
+  }
   dom.btnClipOnly.disabled = busy || !state.backendOnline || !state.activeTab;
   dom.btnClipTailor.disabled = busy || !state.backendOnline || !state.activeTab;
   const hasApp = Boolean(getSelectedApplication());
@@ -708,6 +712,41 @@ dom.chkAutoSubmitUngated.addEventListener("change", () => {
   chrome.storage.local.set({ autoSubmitIfUngated: state.autoSubmitIfUngated });
 });
 
+async function handleBulkClipSearchPage() {
+  clearFeedback();
+  hideCaptchaBanner();
+  setBusy(true);
+
+  try {
+    showFeedback("Scanning visible job listings on this search results page…", "info");
+    const res = await runTabAction({ type: "CLIP_SEARCH_RESULTS_PAGE" });
+    const jobsList = Array.isArray(res.jobs) ? res.jobs : [];
+    if (jobsList.length === 0) {
+      showFeedback("No job listings found on this page.", "warning");
+      return;
+    }
+
+    showFeedback(`Importing ${jobsList.length} listings into HirePilot…`, "info");
+    const saved = await apiFetch("/api/jobs/clip-batch", {
+      method: "POST",
+      body: JSON.stringify({ jobs: jobsList }),
+      timeoutMs: 30000,
+    });
+
+    showFeedback(
+      `Imported ${saved.imported_count} listings (${saved.new_count} new, ${saved.updated_count} updated) into HirePilot Job Discovery!`,
+      "success"
+    );
+  } catch (err) {
+    showFeedback(err instanceof Error ? err.message : String(err), "error");
+  } finally {
+    setBusy(false);
+  }
+}
+
+if (dom.btnClipSearchPage) {
+  dom.btnClipSearchPage.addEventListener("click", handleBulkClipSearchPage);
+}
 dom.btnClipOnly.addEventListener("click", () => handleClipJob({ tailorAfterClip: false }));
 dom.btnClipTailor.addEventListener("click", () => handleClipJob({ tailorAfterClip: true }));
 dom.btnAutofill.addEventListener("click", handleAutofill);

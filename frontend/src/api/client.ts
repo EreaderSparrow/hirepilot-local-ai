@@ -13,6 +13,8 @@ import type {
   BatchAutoApplyRequest,
   BatchAutoApplyResponse,
   BatchTailorResponse,
+  ExternalKeysConfig,
+  ExternalKeysConfigUpdate,
   HealthStatus,
   InboxConfig,
   InboxConfigUpdate,
@@ -24,6 +26,7 @@ import type {
   JobListResponse,
   JobPosting,
   LaunchSessionResponse,
+  LocationAutocompleteResponse,
   ParseCvResponse,
   PortalSessionActionResponse,
   PortalSessionStatus,
@@ -198,10 +201,26 @@ export const api = {
     request<PortalSessionActionResponse>('/api/assist/portal-session/close', {
       method: 'POST',
     }),
+  disconnectPortalSession: (portalId: string) =>
+    request<PortalSessionStatus>(
+      '/api/assist/portal-session/disconnect',
+      jsonInit('POST', { portal_id: portalId })
+    ),
 
   // Read-Only Email Application Tracker
   getInboxConfig: () => request<InboxConfig>('/api/inbox/config'),
   updateInboxConfig: (config: InboxConfigUpdate) =>
     request<InboxConfig>('/api/inbox/config', jsonInit('PUT', config)),
   syncInbox: () => request<InboxSyncResponse>('/api/inbox/sync', { method: 'POST' }),
+
+  // Structured Locations, Google Maps Places & External Aggregator Keys
+  getLocationsConfig: () => request<ExternalKeysConfig>('/api/locations/config'),
+  updateLocationsConfig: (payload: ExternalKeysConfigUpdate) =>
+    request<ExternalKeysConfig>('/api/locations/config', jsonInit('PUT', payload)),
+  autocompleteLocations: (params: { q: string; country?: string; limit?: number }) => {
+    const qs = new URLSearchParams({ q: params.q });
+    if (params.country) qs.set('country', params.country);
+    if (params.limit) qs.set('limit', String(params.limit));
+    return request<LocationAutocompleteResponse>(`/api/locations/autocomplete?${qs.toString()}`);
+  },
 };

@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session
 
 from ai_engine.assisted_applier import (
     close_portal_login_session,
+    disconnect_portal_session,
     get_portal_session_status,
+    get_portal_session_status_async,
     launch_assisted_session,
     open_portal_login_session,
     prepare_autofill_package,
@@ -58,6 +60,10 @@ class BatchTailorRequest(BaseModel):
 class PortalSessionOpenRequest(BaseModel):
     url: Optional[str] = None
     portal_id: Optional[str] = None
+
+
+class PortalSessionDisconnectRequest(BaseModel):
+    portal_id: str
 
 
 class AutopilotConfigRequest(BaseModel):
@@ -164,8 +170,8 @@ async def launch_assisted_session_endpoint(
 
 @router.get("/api/assist/portal-session/status", tags=["Persistent Portal Sessions"])
 async def portal_session_status_endpoint() -> dict[str, Any]:
-    """Return persistent browser profile status, active URLs, and supported career portals."""
-    return get_portal_session_status()
+    """Return persistent browser profile status, active URLs, and real-time portal auth state."""
+    return await get_portal_session_status_async()
 
 
 @router.post("/api/assist/portal-session/open", tags=["Persistent Portal Sessions"])
@@ -181,6 +187,14 @@ async def portal_session_open_endpoint(
 async def portal_session_close_endpoint() -> dict[str, Any]:
     """Close open persistent browser window while keeping browser_profile/ login cookies on disk."""
     return await close_portal_login_session()
+
+
+@router.post("/api/assist/portal-session/disconnect", tags=["Persistent Portal Sessions"])
+async def portal_session_disconnect_endpoint(
+    payload: PortalSessionDisconnectRequest,
+) -> dict[str, Any]:
+    """Clear verified state & domain cookies for a specific portal so the user can switch accounts."""
+    return await disconnect_portal_session(payload.portal_id)
 
 
 @router.get("/api/assist/autopilot-config", tags=["Autonomous Autopilot"])
